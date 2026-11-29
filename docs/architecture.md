@@ -13,10 +13,11 @@ The interactive version is `docs/index.html` (rotate, zoom, click a component, s
 | vault-1, vault-2, vault-3 | hashicorp/vault:1.19.5 | 8200, 8210, 8220 | Raft cluster with Integrated Storage, one active node and two standbys |
 | vault-init | hashicorp/vault:1.19.5 | none | One-shot: initializes on the first run, unseals on every run, seeds config |
 | loadgen | hashicorp/vault:1.19.5 | none | Background traffic every 3 seconds |
-| audit-rotate | hashicorp/vault:1.19.5 | none | Copy and truncate of `audit.log` above 200 MB |
+| audit-rotate | hashicorp/vault:1.19.5 | none | Copy and truncate of each node's `audit.log` above 200 MB |
 | prometheus | quay.io/prometheus/prometheus:v3.16.0 | 9090 | Scrapes all nodes, evaluates alert rules |
 | grafana | grafana/grafana:13.2.6 | 3000 | "Vault overview" dashboard, provisioned |
-| wazuh.manager | wazuh/wazuh-manager:4.14.10 | 1514, 1515 | Reads Vault logs, applies the rules, ships alerts |
+| wazuh-agent-vault-1, -2, -3 | wazuh/wazuh-agent:4.14.10 | none | One agent per Vault node: reads that node's audit and server log, sends them to the manager |
+| wazuh.manager | wazuh/wazuh-manager:4.14.10 | 1514, 1515 | Receives events from the agents, applies the rules, ships alerts |
 | wazuh.indexer | wazuh/wazuh-indexer:4.14.10 | none | Stores alerts (OpenSearch) |
 | wazuh.dashboard | wazuh/wazuh-dashboard:4.14.10 | 8443 | Threat Hunting and the "Vault SIEM" dashboard |
 
@@ -41,13 +42,15 @@ flowchart LR
   V3 -. forward .-> V1
   V1 == raft ==> V2 & V3
   V1 & V2 & V3 -- /v1/sys/metrics --> P[Prometheus] --> G[Grafana]
-  V1 & V2 & V3 -- audit.log + vault-N.log --> VOL[(shared volume)]
-  VOL --> WM[Wazuh manager] --> WI[(Wazuh indexer)] --> WD[Wazuh dashboard]
+  V1 -- logs --> L1[(vault-1-logs)] --> A1[agent vault-1]
+  V2 -- logs --> L2[(vault-2-logs)] --> A2[agent vault-2]
+  V3 -- logs --> L3[(vault-3-logs)] --> A3[agent vault-3]
+  A1 & A2 & A3 -- 1514/tcp --> WM[Wazuh manager] --> WI[(Wazuh indexer)] --> WD[Wazuh dashboard]
 ```
 
 1. Requests. Clients hit any node. Standbys forward to the active node, which writes to Raft and replicates to the followers.
 2. Metrics. Prometheus pulls `/v1/sys/metrics?format=prometheus` from each node every 15 seconds, directly, not through a load balancer, so standbys are visible too.
-3. Logs. The file audit device and the three server logs live on one Docker volume. The Wazuh manager mounts it read-only and reads both as JSON.
+3. Logs. Each node writes its audit log and server log to its own Docker volume. A Wazuh agent container per node mounts that volume read-only, reads both files as JSON and sends the events to the manager over 1514/tcp.
 
 ## Startup sequence
 
@@ -61,7 +64,7 @@ flowchart LR
    - KV v2 at `secret/`, KV v2 at `noisy/` with a 5 req/s rate limit quota, transit key `payments`
    - userpass users alice, bob, carol; AppRole role `web`; policies `app` and `loadgen`
    - `enable_rate_limit_audit_logging=true`
-5. The Wazuh manager starts after `vault-init` completes, so the audit log already exists when the log collector opens it.
+5. The Wazuh manager and the three agents start. Each agent enrolls with the manager on 1515/tcp the first time and keeps its key in its own volume, so it keeps the same agent ID after a restart.
 6. `lab.sh` waits for the Wazuh dashboard and imports the "Vault SIEM" saved objects.
 
 Restarting is safe: `vault-init` sees the cluster is initialized and only unseals.
@@ -73,7 +76,7 @@ Restarting is safe: `vault-init` sees the cluster is initialized and only unseal
 | Three voters | Smallest cluster that survives one node failure. Autopilot fault tolerance is 1. |
 | `unauthenticated_metrics_access = true` | Lets standbys answer `/v1/sys/metrics`. Production should use a token with `read` on `sys/metrics`. |
 | Per-node `log_file` in JSON | Some events never reach the audit log because the endpoints are unauthenticated (rekey). The server log catches them. |
-| Shared log volume, no agent | The manager reads the files itself (agent 000). Fewer moving parts for a lab. |
+| One Wazuh agent per Vault node | Mirrors production, where Vault and Wazuh run on different hosts and share no disk. Each node's logs stay on that node; alerts name the node in `agent.name`. |
 | Level 0 for normal traffic | Every request is decoded, only findings are indexed. Disk stays small. |
 | `enable_rate_limit_audit_logging` | Without it, 429s are invisible to the SIEM. |
 | Vulnerability detection off | The feed is about 8 GB and there are no agents to scan. |

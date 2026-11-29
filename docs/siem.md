@@ -7,13 +7,20 @@
 ## Pipeline
 
 ```
-Vault file audit device  ->  /vault/logs/audit.log     \
-Vault server log (JSON)  ->  /vault/logs/vault-N.log    >  shared volume (read-only in Wazuh)
+vault-N: file audit device -> /vault/logs/audit.log    \
+vault-N: server log (JSON) -> /vault/logs/vault-N.log   >  vault-N-logs volume (this node only)
                                                         /
-Wazuh logcollector (log_format json) -> analysisd (vault_rules.xml) -> alerts -> indexer -> dashboard
+wazuh-agent-vault-N (logcollector, log_format json) --1514/tcp--> wazuh.manager
+wazuh.manager: analysisd (vault_rules.xml) -> alerts -> indexer -> dashboard
 ```
 
-From `wazuh/config/wazuh_cluster/wazuh_manager.conf`:
+Each Vault node has its own log volume and its own Wazuh agent container, which mounts that volume read-only, as an agent installed on a Vault VM reads the local disk. The agents enroll with the manager on 1515/tcp and send events on 1514/tcp. The manager reads no Vault files itself. Alerts carry the node in `agent.name` (vault-1, vault-2, vault-3); `location` is still `/var/log/vault/audit.log` or `/var/log/vault/vault-N.log`.
+
+Only the active node writes audit lines: in Vault Community a standby forwards every request to the active node. A standby's `audit.log` appears the first time it becomes active, and its agent starts reading it then (the agent logs "Could not open file" until that happens).
+
+Each agent reads its files from the first line the first time (`only-future-events` set to `no`) and keeps its read position and enrollment key in volumes (`wazuh-agent-vault-N-pos`, `wazuh-agent-vault-N`). A restarted or recreated agent resumes where it stopped, with the same agent ID, and sends nothing twice.
+
+From `wazuh/config/wazuh_agent/ossec.conf` (the same file for all three agents):
 
 ```xml
 <localfile>
@@ -82,6 +89,10 @@ docker compose restart wazuh.manager
 
 # watch alerts as they arrive
 docker compose exec wazuh.manager tail -f /var/ossec/logs/alerts/alerts.json
+
+# agents and their status
+docker compose exec wazuh.manager /var/ossec/bin/agent_control -l
+docker compose logs wazuh-agent-vault-1
 ```
 
 ## Dashboard

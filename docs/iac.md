@@ -247,7 +247,7 @@ To put Vault back: **Run workflow**, mode **apply**, then approve the deployment
 
 ### 8.4 Who changed Vault?
 
-Every request the apply job makes is in the audit log, with the GitHub user, commit, workflow and run id copied from the job's token:
+Every request the apply job makes is in the audit log, with the GitHub user, commit, workflow and run id copied from the job's token. Each node keeps its own audit log, so read it on the node that was active when the job ran (vault-1 unless the leader changed):
 
 ```bash
 docker compose exec -T vault-1 cat /vault/logs/audit.log \

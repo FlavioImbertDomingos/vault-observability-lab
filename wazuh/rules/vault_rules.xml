@@ -1,6 +1,7 @@
 <!--
   Wazuh rules for HashiCorp Vault audit logs (file audit device, JSON).
-  The manager reads /var/log/vault/audit.log with log_format json (see wazuh_manager.conf).
+  The Wazuh agent on each Vault node reads /var/log/vault/audit.log with log_format json
+  (see wazuh/config/wazuh_agent/ossec.conf) and sends it to the manager.
   Vault writes a "request" and a "response" line per call; the rules alert on responses
   so every call is counted once. Level 0 = decoded but not stored as an alert.
   When several child rules match, Wazuh keeps the highest level, so levels are chosen
