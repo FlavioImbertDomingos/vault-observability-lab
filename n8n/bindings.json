@@ -1,0 +1,32 @@
+{
+  "app-10427-settlement-prod-vendor-api": {
+    "label": "APP-10427 / Settlement / Production / vendor-api",
+    "active": true,
+    "app_id": "app-10427",
+    "workload_key": "settlement",
+    "environment": "prod",
+    "cluster_id": "lab-01",
+    "k8s_namespace": "payments-settlement",
+    "service_account": "settlement-api",
+    "secret_key": "vendor-api",
+    "keycloak_group_path": "/vault-apps/app-10427-settlement-prod-editors",
+    "requester_emails": ["rita@vault-lab.local"],
+    "owner_email": "omar@vault-lab.local",
+    "security_email": "sara@vault-lab.local"
+  },
+  "app-20001-orders-nonprod-vendor-api": {
+    "label": "APP-20001 / Orders / Non-production / vendor-api",
+    "active": true,
+    "app_id": "app-20001",
+    "workload_key": "orders",
+    "environment": "nonprod",
+    "cluster_id": "lab-01",
+    "k8s_namespace": "orders",
+    "service_account": "orders-api",
+    "secret_key": "vendor-api",
+    "keycloak_group_path": "/vault-apps/app-20001-orders-nonprod-editors",
+    "requester_emails": ["rita@vault-lab.local", "olga@vault-lab.local"],
+    "owner_email": "omar@vault-lab.local",
+    "security_email": ""
+  }
+}
