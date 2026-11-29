@@ -16,6 +16,8 @@
 #   ./lab.sh secrets-check               which Terraform resources hold the demo password in state
 #   ./lab.sh oidc up|down|status         Keycloak as OIDC provider, Vault logins mapped from its groups
 #   ./lab.sh iac up|runner|status|down   GitHub Actions pipeline for terraform/lab (plan, approve, apply)
+#   ./lab.sh n8n up|down|status          onboarding form with email approvals (n8n + Mailpit), provisions Vault
+#   ./lab.sh k8s up|demo|down|status     kind Kubernetes cluster wired to Vault, Agent Injector, demo app
 #   ./lab.sh token b    print the root token of cloud-b
 #   ./lab.sh down       stop (keeps data)
 #   ./lab.sh reset      stop and delete ALL data, secrets and Wazuh certs
@@ -83,12 +85,17 @@ CORE_PORTS="VAULT_PORT VAULT2_PORT VAULT3_PORT PROMETHEUS_PORT GRAFANA_PORT"
 VAULTB1_PORT=${VAULTB1_PORT:-8300}; VAULTB2_PORT=${VAULTB2_PORT:-8310}; VAULTB3_PORT=${VAULTB3_PORT:-8320}
 B_PORTS="VAULTB1_PORT VAULTB2_PORT VAULTB3_PORT"
 B_SERVICES="vaultb-1 vaultb-2 vaultb-3 vaultb-init loadgen-b"
-MC="docker compose --profile multicloud --profile oidc --profile iac"   # down/reset cover every profile
+MC="docker compose --profile multicloud --profile oidc --profile iac --profile n8n"   # down/reset cover every profile
 IAC="docker compose --profile iac"
 TFSTATE_PORT=${TFSTATE_PORT:-5433}
 GITHUB_REPO=${GITHUB_REPO:-FlavioImbertDomingos/vault-observability-lab}
 KEYCLOAK_PORT=${KEYCLOAK_PORT:-8180}
 OIDC="docker compose --profile oidc"
+N8N="docker compose --profile n8n"
+N8N_PORT=${N8N_PORT:-5678}; MAILPIT_PORT=${MAILPIT_PORT:-8025}
+N8N_ADMIN_EMAIL=${N8N_ADMIN_EMAIL:-admin@vault-lab.local}
+N8N_ADMIN_PASSWORD=${N8N_ADMIN_PASSWORD:-VaultLab-n8n-1}
+ONBOARDING_CLIENT_SECRET=${ONBOARDING_CLIENT_SECRET:-onboarding-lab-secret}
 
 # ------------------------------------------------------------ multi-cloud helpers
 versions_b() {
@@ -161,6 +168,101 @@ oidc() {
       curl -s --max-time 3 "http://localhost:$KEYCLOAK_PORT/realms/lab/.well-known/openid-configuration" \
         | grep -o '"issuer":"[^"]*"' || echo "Keycloak is not answering on port $KEYCLOAK_PORT" ;;
     *) echo "Usage: ./lab.sh oidc up|down|status"; exit 1 ;;
+  esac
+}
+
+# ------------------------------------------------------------ n8n onboarding intake
+n8n_wait() {
+  printf "Waiting for n8n"
+  local i
+  for i in $(seq 1 90); do
+    curl -sf --max-time 2 "http://localhost:$N8N_PORT/healthz" >/dev/null && { echo; return 0; }
+    printf "."; sleep 2
+  done; echo; echo "n8n did not start. Last lines:"; $N8N logs --tail 20 n8n; exit 1
+}
+
+n8n_flow() {
+  case "${1:-}" in
+    up)
+      [ -n "$(root_token)" ] || { echo "cloud-a is not initialized. Run: ./lab.sh up"; exit 1; }
+      if [ -z "$($OIDC ps -q keycloak 2>/dev/null)" ]; then echo "Keycloak is not running; starting it first."; oidc up; echo; fi
+      check_ports N8N_PORT MAILPIT_PORT
+      $N8N up -d mailpit n8n
+      n8n_wait
+      echo "Keycloak (groups, users, read-only lookup client):"
+      docker compose exec -T -e ONBOARDING_CLIENT_SECRET="$ONBOARDING_CLIENT_SECRET" keycloak bash -s < n8n/keycloak-groups.sh
+      echo "Vault (kv/, auth/k8s-lab-01, policy onboarding-provisioner, AppRole n8n-onboarding):"
+      docker compose cp n8n/provisioner-policy.hcl vault-1:/tmp/provisioner-policy.hcl >/dev/null 2>&1
+      local out role_id secret_id
+      out=$(docker compose exec -T -e VAULT_TOKEN="$(root_token)" vault-1 sh -s < n8n/vault-setup.sh)
+      role_id=$(echo "$out" | sed -n 's/^role_id=//p'); secret_id=$(echo "$out" | sed -n 's/^secret_id=//p')
+      [ -n "$role_id" ] && [ -n "$secret_id" ] || { echo "$out"; echo "Vault setup failed."; exit 1; }
+      docker compose exec -T -e VAULT_TOKEN="$(root_token)" vault-1 \
+        vault kv put -mount=kv platform/onboarding-bindings - < n8n/bindings.json >/dev/null \
+        || { echo "Could not write the registry to kv/platform/onboarding-bindings (see the error above)."; exit 1; }
+      echo "  registry n8n/bindings.json -> kv/platform/onboarding-bindings"
+      echo "n8n (owner account, credentials, workflow):"
+      curl -s -o /dev/null -X POST "http://localhost:$N8N_PORT/rest/owner/setup" -H 'Content-Type: application/json' \
+        -d "{\"email\":\"$N8N_ADMIN_EMAIL\",\"firstName\":\"Lab\",\"lastName\":\"Admin\",\"password\":\"$N8N_ADMIN_PASSWORD\"}" || true
+      printf '[{"id":"labvaultapprole1","name":"Vault AppRole n8n-onboarding","type":"httpCustomAuth","data":{"json":"{\\"body\\":{\\"role_id\\":\\"%s\\",\\"secret_id\\":\\"%s\\"}}"}},
+{"id":"labkeycloakcli01","name":"Keycloak vault-onboarding client","type":"httpBasicAuth","data":{"user":"vault-onboarding","password":"%s"}},
+{"id":"labmailpitsmtp01","name":"Mailpit SMTP","type":"smtp","data":{"user":"","password":"","host":"mailpit","port":1025,"secure":false,"disableStartTls":true}}]' \
+        "$role_id" "$secret_id" "$ONBOARDING_CLIENT_SECRET" \
+        | $N8N exec -T n8n sh -c 'cat > /tmp/creds.json && n8n import:credentials --input=/tmp/creds.json; rm -f /tmp/creds.json' 2>&1 | grep -i 'imported\|error' || true
+      $N8N exec -T n8n n8n import:workflow --input=/lab-n8n/vault-onboarding.workflow.json 2>&1 | grep -i 'imported\|error' || true
+      $N8N exec -T n8n n8n publish:workflow --id=vaultonboarding1 2>&1 | grep -iv 'license\|deprecat' | tail -2 || true
+      $N8N restart n8n >/dev/null 2>&1
+      n8n_wait
+      local i   # the published workflow registers its form a few seconds after start
+      for i in $(seq 1 30); do curl -s "http://localhost:$N8N_PORT/form/vault-onboarding" | grep -q field-0 && break; sleep 2; done
+      echo
+      echo "Form:     http://localhost:$N8N_PORT/form/vault-onboarding"
+      echo "Mail:     http://localhost:$MAILPIT_PORT   (every message, approval links included)"
+      echo "n8n:      http://localhost:$N8N_PORT   ($N8N_ADMIN_EMAIL / $N8N_ADMIN_PASSWORD), workflow \"Vault onboarding\""
+      echo "Try:      requester rita@vault-lab.local, binding app-20001-orders-nonprod-vendor-api (one approval)" ;;
+    down)
+      $N8N stop n8n mailpit >/dev/null 2>&1
+      echo "n8n and Mailpit stopped. Data kept; ./lab.sh n8n up starts them again." ;;
+    status|"")
+      $N8N ps n8n mailpit
+      curl -s -o /dev/null -w "form: HTTP %{http_code}\n" "http://localhost:$N8N_PORT/form/vault-onboarding" || true ;;
+    *) echo "Usage: ./lab.sh n8n up|down|status"; exit 1 ;;
+  esac
+}
+
+# ------------------------------------------------------------ Kubernetes (kind)
+k8s() {
+  local ctx="kind-${KIND_CLUSTER:-vault-lab-01}"
+  case "${1:-}" in
+    up)
+      [ -n "$(root_token)" ] || { echo "cloud-a is not initialized. Run: ./lab.sh up"; exit 1; }
+      bash k8s/setup.sh ;;
+    demo)
+      if ! docker compose exec -T -e VAULT_TOKEN="$(root_token)" vault-1 \
+           vault read auth/k8s-lab-01/role/app-10427-settlement-prod >/dev/null 2>&1; then
+        echo "Note: the Vault role app-10427-settlement-prod does not exist yet, so the Pods will wait"
+        echo "in Init (\"invalid role name\"). Submit and approve the settlement request in the n8n form,"
+        echo "then restart the Pod: the init container gives up and Kubernetes backs off up to 5 minutes."
+        echo "  kubectl --context $ctx -n payments-settlement delete pod -l app=settlement-api"
+        echo
+      fi
+      kubectl --context "$ctx" apply -f k8s/demo.yaml
+      echo "Waiting for the settlement Pod (the Agent init container logs in first)..."
+      kubectl --context "$ctx" -n payments-settlement rollout status deploy/settlement-api --timeout=120s || true
+      kubectl --context "$ctx" -n payments-settlement logs deploy/settlement-api -c app --tail=3 || true
+      echo; echo "The intruder Pod (same ServiceAccount name, wrong namespace) should be stuck in Init:"
+      kubectl --context "$ctx" -n intruder get pods
+      kubectl --context "$ctx" -n intruder logs deploy/settlement-api -c vault-agent-init --tail=3 2>/dev/null || true ;;
+    status|"")
+      kubectl --context "$ctx" -n vault get pods 2>/dev/null || { echo "No cluster. Run: ./lab.sh k8s up"; return; }
+      kubectl --context "$ctx" get pods -A -l app=settlement-api ;;
+    down)
+      local s c
+      for s in vault-1 vault-2 vault-3; do
+        c=$(docker compose ps -q "$s"); [ -n "$c" ] && docker network disconnect kind "$c" >/dev/null 2>&1 || true
+      done
+      kind delete cluster --name "${KIND_CLUSTER:-vault-lab-01}" ;;
+    *) echo "Usage: ./lab.sh k8s up|demo|status|down"; exit 1 ;;
   esac
 }
 
@@ -422,6 +524,10 @@ case "${1:-}" in
     secrets_check ;;
   oidc)
     shift; oidc "$@" ;;
+  n8n)
+    shift; n8n_flow "$@" ;;
+  k8s)
+    shift; k8s "$@" ;;
   iac)
     shift; iac "$@" ;;
   unseal)

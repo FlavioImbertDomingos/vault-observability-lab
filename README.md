@@ -21,7 +21,7 @@ Interactive 3D view: [`docs/index.html`](docs/index.html) (rotate, zoom, click a
 | IaC pipeline | Vault configuration changes only through pull requests: GitHub Actions plans on a self-hosted runner in the lab, a reviewer approves, the pipeline applies; jobs log in to Vault with GitHub OIDC tokens; nightly drift check |
 | OIDC | `./lab.sh oidc up` adds Keycloak; people log in with `vault login -method=oidc` or the UI, and their Keycloak group decides their Vault policies |
 | Terraform | Runs with its own least-privilege policy and a 30-minute token, never root; a demo of secrets in state next to ephemeral resources and write-only arguments; a staged exercise that imports hand-made config |
-| Docs | [Containers](docs/containers.md), [Accessing Vault](docs/access.md), [Multi-cloud](docs/multicloud.md), [Terraform](docs/terraform.md), [IaC pipeline](docs/iac.md), [OIDC](docs/oidc.md), [Architecture](docs/architecture.md), [Metrics](docs/metrics.md), [SIEM](docs/siem.md), [Upgrades](docs/upgrades.md), [Exercises](docs/exercises.md), [Troubleshooting](docs/troubleshooting.md) |
+| Docs | [Containers](docs/containers.md), [Onboarding flow](docs/onboarding-flow.md), [Accessing Vault](docs/access.md), [Multi-cloud](docs/multicloud.md), [Terraform](docs/terraform.md), [IaC pipeline](docs/iac.md), [OIDC](docs/oidc.md), [Architecture](docs/architecture.md), [Metrics](docs/metrics.md), [SIEM](docs/siem.md), [Upgrades](docs/upgrades.md), [Exercises](docs/exercises.md), [Troubleshooting](docs/troubleshooting.md) |
 
 ## Screenshots
 
@@ -81,6 +81,8 @@ Less memory? `./lab.sh core` runs Vault, Prometheus and Grafana only (about 1 GB
 | `./lab.sh iac up` | State database, Vault bootstrap and runner for the pull-request pipeline |
 | `./lab.sh iac runner <token>` | Register the self-hosted GitHub Actions runner |
 | `./lab.sh tf lab plan` | Plan the pipeline-owned configuration locally (read only; apply is refused) |
+| `./lab.sh n8n up` | Onboarding form with email approvals (n8n + Mailpit) that provisions Vault |
+| `./lab.sh k8s up` / `demo` | kind Kubernetes cluster wired to Vault, Agent Injector, demo app |
 | `./lab.sh token b` | Root token of cloud-b |
 | `./lab.sh down` | Stop, keep data |
 | `./lab.sh reset` | Delete all data, secrets and certificates |
@@ -202,6 +204,16 @@ Keycloak runs as one more container with a realm imported from `oidc/realm-lab.j
 | ![Keycloak](docs/img/oidc-keycloak-login.png) | ![Vault UI](docs/img/oidc-vault-ui.png) |
 
 Testing it turned up two things: a user in no group cannot log in at all (Keycloak omits the claim, Vault refuses), and failed OIDC logins were invisible to the existing failed-login rule, so Wazuh has two new rules for them. Details, the hosts entry explained and settings for Entra ID, Okta and Google: [docs/oidc.md](docs/oidc.md).
+
+## Onboarding flow: form, approvals, Kubernetes
+
+`./lab.sh n8n up` adds an application onboarding flow you can run end to end: a request form in n8n, checks against a binding registry kept in Vault and against Keycloak groups, email approvals by the requester, the app owner and security (caught by Mailpit), then Vault provisioning through an AppRole that may only create objects named `app-*`. `./lab.sh k8s up` starts a kind cluster with the Vault Agent Injector, so a Pod with the approved ServiceAccount reads the secret and the same Pod in another namespace is refused.
+
+| Request form | Owner approval in Mailpit |
+|---|---|
+| ![Form](docs/img/n8n-form.png) | ![Approval](docs/img/mailpit-owner-approval.png) |
+
+Testing it showed that n8n approval links ignore bots (a mail scanner cannot approve), that `binding` is a blocked word in n8n expressions, and that a Vault policy can limit which names an automation creates but not what it writes inside a policy. Walkthrough, test results and the Kubernetes details: [docs/onboarding-flow.md](docs/onboarding-flow.md).
 
 ## Exercises
 

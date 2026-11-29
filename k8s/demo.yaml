@@ -1,0 +1,88 @@
+# Workloads for the onboarding flow (./lab.sh k8s demo). Each container prints the file the
+# Vault Agent renders, every 15 seconds, so "kubectl logs" shows the secret arriving and
+# changing after a rotation. The role names are the ones the n8n workflow creates.
+apiVersion: v1
+kind: Namespace
+metadata: { name: payments-settlement }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: settlement-api, namespace: payments-settlement }
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: settlement-api, namespace: payments-settlement }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: settlement-api } }
+  template:
+    metadata:
+      labels: { app: settlement-api }
+      annotations:
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/auth-path: "auth/k8s-lab-01"
+        vault.hashicorp.com/role: "app-10427-settlement-prod"
+        vault.hashicorp.com/agent-service-account-token-volume-name: "vault-login"
+        vault.hashicorp.com/agent-inject-secret-vendor-api: "kv/data/apps/app-10427/settlement/vendor-api"
+        vault.hashicorp.com/agent-inject-template-vendor-api: |
+          {{- with secret "kv/data/apps/app-10427/settlement/vendor-api" -}}
+          {{- .Data.data.api_key -}}
+          {{- end -}}
+        vault.hashicorp.com/template-static-secret-render-interval: "30s"   # lab: notice rotations quickly
+    spec:
+      serviceAccountName: settlement-api
+      automountServiceAccountToken: false
+      containers:
+        - name: app
+          image: busybox:1.37
+          command: ["sh", "-c", "while true; do echo \"$(date -u +%T) vendor-api=$(cat /vault/secrets/vendor-api 2>/dev/null)\"; sleep 15; done"]
+      volumes:
+        - name: vault-login
+          projected:
+            sources:
+              - serviceAccountToken: { audience: vault, expirationSeconds: 600, path: token }
+---
+# Negative test: same ServiceAccount NAME, different namespace. The role binds
+# settlement-api in payments-settlement only, so Vault must refuse this Pod's login.
+apiVersion: v1
+kind: Namespace
+metadata: { name: intruder }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: { name: settlement-api, namespace: intruder }
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: settlement-api, namespace: intruder }
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: settlement-api } }
+  template:
+    metadata:
+      labels: { app: settlement-api }
+      annotations:
+        vault.hashicorp.com/agent-inject: "true"
+        vault.hashicorp.com/auth-path: "auth/k8s-lab-01"
+        vault.hashicorp.com/role: "app-10427-settlement-prod"
+        vault.hashicorp.com/agent-service-account-token-volume-name: "vault-login"
+        vault.hashicorp.com/agent-inject-secret-vendor-api: "kv/data/apps/app-10427/settlement/vendor-api"
+        vault.hashicorp.com/agent-inject-template-vendor-api: |
+          {{- with secret "kv/data/apps/app-10427/settlement/vendor-api" -}}
+          {{- .Data.data.api_key -}}
+          {{- end -}}
+        vault.hashicorp.com/template-static-secret-render-interval: "30s"   # lab: notice rotations quickly
+    spec:
+      serviceAccountName: settlement-api
+      automountServiceAccountToken: false
+      containers:
+        - name: app
+          image: busybox:1.37
+          command: ["sh", "-c", "while true; do echo \"$(date -u +%T) vendor-api=$(cat /vault/secrets/vendor-api 2>/dev/null)\"; sleep 15; done"]
+      volumes:
+        - name: vault-login
+          projected:
+            sources:
+              - serviceAccountToken: { audience: vault, expirationSeconds: 600, path: token }

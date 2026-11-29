@@ -1,0 +1,39 @@
+# n8n onboarding intake (./lab.sh n8n up). Included from docker-compose.yml.
+# n8n hosts the request form and the approval steps; Mailpit catches every email
+# (approval links included) so nothing leaves the machine.
+services:
+  mailpit:
+    image: axllent/mailpit:${MAILPIT_VERSION:-v1.34.0}
+    profiles: [n8n]
+    restart: unless-stopped
+    ports:
+      - "${MAILPIT_PORT:-8025}:8025"     # web UI: every message the lab sends
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: "true"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "true"
+
+  n8n:
+    image: n8nio/n8n:${N8N_VERSION:-2.49.8}
+    profiles: [n8n]
+    restart: unless-stopped
+    ports:
+      - "${N8N_PORT:-5678}:5678"
+    environment:
+      N8N_HOST: localhost
+      N8N_PORT: "5678"
+      N8N_LISTEN_ADDRESS: 0.0.0.0
+      N8N_PROTOCOL: http
+      N8N_WEBHOOK_URL: http://localhost:${N8N_PORT:-5678}/   # base of form and approval links
+      N8N_SECURE_COOKIE: "false"                          # plain http in the lab
+      N8N_ENCRYPTION_KEY: ${N8N_ENCRYPTION_KEY:-vault-lab-n8n-key-change-me}
+      GENERIC_TIMEZONE: ${TZ:-America/Phoenix}
+      NODE_FUNCTION_ALLOW_BUILTIN: crypto                 # SHA-256 of the approval snapshot
+      N8N_DIAGNOSTICS_ENABLED: "false"
+      N8N_PERSONALIZATION_ENABLED: "false"
+    volumes:
+      - n8n-data:/home/node/.n8n
+      - .:/lab-n8n:ro          # this folder (paths in an included file are relative to it)
+    depends_on: [mailpit]
+
+volumes:
+  n8n-data:

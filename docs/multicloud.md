@@ -108,7 +108,7 @@ Terraform reports one change on cloud-b only, with the exact difference, and `./
 
 - Prometheus: one scrape job per cluster with a `cluster` label (cloud-b's targets come from `prometheus/targets/cloud-b.json`, written by `lab.sh`). The alert rules aggregate `by (cluster)`, so "no active node" or "fault tolerance 0" names the cluster.
 - Grafana: the "Vault overview" dashboard has a Cluster selector; the "Vault multi-cloud" dashboard puts both clusters side by side (unsealed nodes, fault tolerance, active node, request rate, p99 latency, leases, tokens, KV secrets per mount, audit failures, commit time, memory).
-- Wazuh: one manager reads both clusters' logs; the `location` field tells them apart. The Vault SIEM dashboard has an "Alerts by cluster" panel.
+- Wazuh: one manager receives both clusters' logs from one agent per node (vault-N and vaultb-N); the `location` field and `agent.name` tell them apart. The Vault SIEM dashboard has an "Alerts by cluster" panel.
 
 ## Lessons from running it
 

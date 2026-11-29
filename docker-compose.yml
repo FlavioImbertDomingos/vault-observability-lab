@@ -5,6 +5,9 @@
 
 name: vault-lab
 
+include:
+  - n8n/compose.yml   # n8n + Mailpit (profile n8n)
+
 x-vault-node: &vault-node
   image: hashicorp/vault:${VAULT_VERSION:-1.19.5}
   command: server
@@ -27,6 +30,14 @@ x-vault-client: &vault-client
     - ./secrets:/secrets
     - ./backups:/backups
 
+x-wazuh-agent: &wazuh-agent
+  # One agent per Vault node, like an agent installed on each Vault VM. It reads the node's
+  # log volume read-only and ships to wazuh.manager over 1514/tcp (enrollment on 1515).
+  image: wazuh/wazuh-agent:${WAZUH_VERSION:-4.14.10}
+  restart: unless-stopped
+  depends_on:
+    wazuh.manager: { condition: service_started }
+
 services:
   # ---------------------------------------------------------------- Vault
   vault-1:
@@ -39,8 +50,8 @@ services:
       VAULT_RAFT_NODE_ID: vault-1
       VAULT_API_ADDR: http://vault-1:8200
       VAULT_CLUSTER_ADDR: http://vault-1:8201
-    # vault-audit holds the audit log and the three server logs; Wazuh reads it
-    volumes: [./vault/config/vault.hcl:/vault/config/vault.hcl:ro, ./vault/nodes/vault-1.hcl:/vault/config/node.hcl:ro, vault-audit:/vault/logs, vault-1-data:/vault/file]
+    # vault-N-logs holds this node's audit log and server log; only this node's Wazuh agent reads it
+    volumes: [./vault/config/vault.hcl:/vault/config/vault.hcl:ro, ./vault/nodes/vault-1.hcl:/vault/config/node.hcl:ro, vault-1-logs:/vault/logs, vault-1-data:/vault/file]
 
   vault-2:
     <<: *vault-node
@@ -52,7 +63,7 @@ services:
       VAULT_RAFT_NODE_ID: vault-2
       VAULT_API_ADDR: http://vault-2:8200
       VAULT_CLUSTER_ADDR: http://vault-2:8201
-    volumes: [./vault/config/vault.hcl:/vault/config/vault.hcl:ro, ./vault/nodes/vault-2.hcl:/vault/config/node.hcl:ro, vault-audit:/vault/logs, vault-2-data:/vault/file]
+    volumes: [./vault/config/vault.hcl:/vault/config/vault.hcl:ro, ./vault/nodes/vault-2.hcl:/vault/config/node.hcl:ro, vault-2-logs:/vault/logs, vault-2-data:/vault/file]
 
   vault-3:
     <<: *vault-node
@@ -64,7 +75,7 @@ services:
       VAULT_RAFT_NODE_ID: vault-3
       VAULT_API_ADDR: http://vault-3:8200
       VAULT_CLUSTER_ADDR: http://vault-3:8201
-    volumes: [./vault/config/vault.hcl:/vault/config/vault.hcl:ro, ./vault/nodes/vault-3.hcl:/vault/config/node.hcl:ro, vault-audit:/vault/logs, vault-3-data:/vault/file]
+    volumes: [./vault/config/vault.hcl:/vault/config/vault.hcl:ro, ./vault/nodes/vault-3.hcl:/vault/config/node.hcl:ro, vault-3-logs:/vault/logs, vault-3-data:/vault/file]
 
   vault-init:                     # runs once per "up": init on first run, unseal every run
     <<: *vault-client
@@ -98,7 +109,7 @@ services:
       VAULT_RAFT_NODE_ID: vaultb-1
       VAULT_API_ADDR: http://vaultb-1:8200
       VAULT_CLUSTER_ADDR: http://vaultb-1:8201
-    volumes: [./vault/config/vault-b.hcl:/vault/config/vault.hcl:ro, ./vault/nodes/vaultb-1.hcl:/vault/config/node.hcl:ro, vaultb-audit:/vault/logs, vaultb-1-data:/vault/file]
+    volumes: [./vault/config/vault-b.hcl:/vault/config/vault.hcl:ro, ./vault/nodes/vaultb-1.hcl:/vault/config/node.hcl:ro, vaultb-1-logs:/vault/logs, vaultb-1-data:/vault/file]
 
   vaultb-2:
     <<: *vault-node
@@ -111,7 +122,7 @@ services:
       VAULT_RAFT_NODE_ID: vaultb-2
       VAULT_API_ADDR: http://vaultb-2:8200
       VAULT_CLUSTER_ADDR: http://vaultb-2:8201
-    volumes: [./vault/config/vault-b.hcl:/vault/config/vault.hcl:ro, ./vault/nodes/vaultb-2.hcl:/vault/config/node.hcl:ro, vaultb-audit:/vault/logs, vaultb-2-data:/vault/file]
+    volumes: [./vault/config/vault-b.hcl:/vault/config/vault.hcl:ro, ./vault/nodes/vaultb-2.hcl:/vault/config/node.hcl:ro, vaultb-2-logs:/vault/logs, vaultb-2-data:/vault/file]
 
   vaultb-3:
     <<: *vault-node
@@ -124,7 +135,7 @@ services:
       VAULT_RAFT_NODE_ID: vaultb-3
       VAULT_API_ADDR: http://vaultb-3:8200
       VAULT_CLUSTER_ADDR: http://vaultb-3:8201
-    volumes: [./vault/config/vault-b.hcl:/vault/config/vault.hcl:ro, ./vault/nodes/vaultb-3.hcl:/vault/config/node.hcl:ro, vaultb-audit:/vault/logs, vaultb-3-data:/vault/file]
+    volumes: [./vault/config/vault-b.hcl:/vault/config/vault.hcl:ro, ./vault/nodes/vaultb-3.hcl:/vault/config/node.hcl:ro, vaultb-3-logs:/vault/logs, vaultb-3-data:/vault/file]
 
   vaultb-init:
     <<: *vault-client
@@ -243,23 +254,27 @@ services:
       - grafana-data:/var/lib/grafana
     depends_on: [prometheus]
 
-  # Keeps the shared audit log from filling the disk: copy + truncate above AUDIT_MAX_MB.
-  # Vault opens the file in append mode, so truncation is safe; Wazuh notices and re-reads.
+  # Keeps the audit logs from filling the disk: copy + truncate above AUDIT_MAX_MB.
+  # Vault opens the file in append mode, so truncation is safe; the agents notice and re-read.
   audit-rotate:
     image: hashicorp/vault:${VAULT_VERSION:-1.19.5}
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
         while true; do
-          f=/vault/logs/audit.log
-          if [ -f $$f ] && [ $$(du -m $$f | cut -f1) -ge $${AUDIT_MAX_MB:-200} ]; then
-            cp $$f $$f.1 && : > $$f && echo "rotated audit.log"
-          fi
+          for f in /logs/*/audit.log; do
+            if [ -f $$f ] && [ $$(du -m $$f | cut -f1) -ge $${AUDIT_MAX_MB:-200} ]; then
+              cp $$f $$f.1 && : > $$f && echo "rotated $$f"
+            fi
+          done
           sleep 300
         done
     environment:
       AUDIT_MAX_MB: ${AUDIT_MAX_MB:-200}
-    volumes: [vault-audit:/vault/logs]
+    volumes:
+      - vault-1-logs:/logs/vault-1
+      - vault-2-logs:/logs/vault-2
+      - vault-3-logs:/logs/vault-3
     restart: unless-stopped
 
   # ----------------------------------------------------------------- SIEM
@@ -273,7 +288,7 @@ services:
       memlock: { soft: -1, hard: -1 }
       nofile: { soft: 655360, hard: 655360 }
     ports:
-      - "${WAZUH_AGENT_PORT:-1514}:1514"     # agents (optional: enroll your laptop or VMs later)
+      - "${WAZUH_AGENT_PORT:-1514}:1514"     # agents: the vault-N agents below, your laptop or VMs
       - "${WAZUH_ENROLL_PORT:-1515}:1515"
     environment:
       - INDEXER_URL=https://wazuh.indexer:9200
@@ -303,12 +318,90 @@ services:
       - ./wazuh/config/wazuh_cluster/wazuh_manager.conf:/wazuh-config-mount/etc/ossec.conf
       # mounted in place so edits apply on "docker compose restart wazuh.manager"
       - ./wazuh/rules/vault_rules.xml:/var/ossec/etc/rules/vault_rules.xml:ro
-      - vault-audit:/var/log/vault:ro          # Vault audit log + server logs
-      - vaultb-audit:/var/log/vault-b:ro       # same for the second cluster (empty unless multicloud)
     depends_on:
       wazuh.indexer: { condition: service_started }
-      # start after Vault created audit.log, so logcollector picks it up from the first line
-      vault-init: { condition: service_completed_successfully }
+
+  # Wazuh agents: one per Vault node. The manager reads no Vault files itself.
+  wazuh-agent-vault-1:
+    <<: *wazuh-agent
+    hostname: agent-vault-1     # not the node's name: Docker DNS would answer "vault-1" with both containers
+    environment:
+      WAZUH_MANAGER_SERVER: wazuh.manager
+      WAZUH_AGENT_NAME: vault-1
+      WAZUH_AGENT_GROUP: default
+    volumes:
+      - ./wazuh/config/wazuh_agent/ossec.conf:/wazuh-config-mount/etc/ossec.conf:ro
+      - vault-1-logs:/var/log/vault:ro                 # this node's audit.log and vault-1.log
+      - wazuh-agent-vault-1:/var/ossec/etc             # keeps the agent key across restarts
+      - wazuh-agent-vault-1-pos:/var/ossec/queue/logcollector   # read position, so a restart resumes instead of re-reading
+
+  wazuh-agent-vault-2:
+    <<: *wazuh-agent
+    hostname: agent-vault-2     # not the node's name: Docker DNS would answer "vault-2" with both containers
+    environment:
+      WAZUH_MANAGER_SERVER: wazuh.manager
+      WAZUH_AGENT_NAME: vault-2
+      WAZUH_AGENT_GROUP: default
+    volumes:
+      - ./wazuh/config/wazuh_agent/ossec.conf:/wazuh-config-mount/etc/ossec.conf:ro
+      - vault-2-logs:/var/log/vault:ro                 # this node's audit.log and vault-2.log
+      - wazuh-agent-vault-2:/var/ossec/etc             # keeps the agent key across restarts
+      - wazuh-agent-vault-2-pos:/var/ossec/queue/logcollector   # read position, so a restart resumes instead of re-reading
+
+  wazuh-agent-vault-3:
+    <<: *wazuh-agent
+    hostname: agent-vault-3     # not the node's name: Docker DNS would answer "vault-3" with both containers
+    environment:
+      WAZUH_MANAGER_SERVER: wazuh.manager
+      WAZUH_AGENT_NAME: vault-3
+      WAZUH_AGENT_GROUP: default
+    volumes:
+      - ./wazuh/config/wazuh_agent/ossec.conf:/wazuh-config-mount/etc/ossec.conf:ro
+      - vault-3-logs:/var/log/vault:ro                 # this node's audit.log and vault-3.log
+      - wazuh-agent-vault-3:/var/ossec/etc             # keeps the agent key across restarts
+      - wazuh-agent-vault-3-pos:/var/ossec/queue/logcollector   # read position, so a restart resumes instead of re-reading
+
+  wazuh-agent-vaultb-1:
+    <<: *wazuh-agent
+    profiles: [multicloud]
+    hostname: agent-vaultb-1     # not the node's name: Docker DNS would answer "vaultb-1" with both containers
+    environment:
+      WAZUH_MANAGER_SERVER: wazuh.manager
+      WAZUH_AGENT_NAME: vaultb-1
+      WAZUH_AGENT_GROUP: default
+    volumes:
+      - ./wazuh/config/wazuh_agent/ossec-b.conf:/wazuh-config-mount/etc/ossec.conf:ro
+      - vaultb-1-logs:/var/log/vault-b:ro
+      - wazuh-agent-vaultb-1:/var/ossec/etc
+      - wazuh-agent-vaultb-1-pos:/var/ossec/queue/logcollector
+
+  wazuh-agent-vaultb-2:
+    <<: *wazuh-agent
+    profiles: [multicloud]
+    hostname: agent-vaultb-2     # not the node's name: Docker DNS would answer "vaultb-2" with both containers
+    environment:
+      WAZUH_MANAGER_SERVER: wazuh.manager
+      WAZUH_AGENT_NAME: vaultb-2
+      WAZUH_AGENT_GROUP: default
+    volumes:
+      - ./wazuh/config/wazuh_agent/ossec-b.conf:/wazuh-config-mount/etc/ossec.conf:ro
+      - vaultb-2-logs:/var/log/vault-b:ro
+      - wazuh-agent-vaultb-2:/var/ossec/etc
+      - wazuh-agent-vaultb-2-pos:/var/ossec/queue/logcollector
+
+  wazuh-agent-vaultb-3:
+    <<: *wazuh-agent
+    profiles: [multicloud]
+    hostname: agent-vaultb-3     # not the node's name: Docker DNS would answer "vaultb-3" with both containers
+    environment:
+      WAZUH_MANAGER_SERVER: wazuh.manager
+      WAZUH_AGENT_NAME: vaultb-3
+      WAZUH_AGENT_GROUP: default
+    volumes:
+      - ./wazuh/config/wazuh_agent/ossec-b.conf:/wazuh-config-mount/etc/ossec.conf:ro
+      - vaultb-3-logs:/var/log/vault-b:ro
+      - wazuh-agent-vaultb-3:/var/ossec/etc
+      - wazuh-agent-vaultb-3-pos:/var/ossec/queue/logcollector
 
   wazuh.indexer:
     image: wazuh/wazuh-indexer:${WAZUH_VERSION:-4.14.10}
@@ -354,10 +447,14 @@ services:
     depends_on: [wazuh.indexer, wazuh.manager]
 
 volumes:
-  vault-audit:
+  vault-1-logs:
+  vault-2-logs:
+  vault-3-logs:
   tfstate-data:
   gh-runner:
-  vaultb-audit:
+  vaultb-1-logs:
+  vaultb-2-logs:
+  vaultb-3-logs:
   vaultb-1-data:
   vaultb-2-data:
   vaultb-3-data:
@@ -380,3 +477,15 @@ volumes:
   wazuh-indexer-data:
   wazuh-dashboard-config:
   wazuh-dashboard-custom:
+  wazuh-agent-vault-1:
+  wazuh-agent-vault-2:
+  wazuh-agent-vault-3:
+  wazuh-agent-vaultb-1:
+  wazuh-agent-vaultb-2:
+  wazuh-agent-vaultb-3:
+  wazuh-agent-vault-1-pos:
+  wazuh-agent-vault-2-pos:
+  wazuh-agent-vault-3-pos:
+  wazuh-agent-vaultb-1-pos:
+  wazuh-agent-vaultb-2-pos:
+  wazuh-agent-vaultb-3-pos:

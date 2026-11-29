@@ -1,0 +1,1739 @@
+{
+  "name": "Vault onboarding",
+  "nodes": [
+    {
+      "id": "50630f8f-e271-5fc5-b17f-222349d58597",
+      "name": "Request form",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "formTitle": "Onboard an application to Vault",
+        "formDescription": "Pick a registered binding. Never paste a credential into this form.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Your email",
+              "fieldType": "email",
+              "requiredField": true
+            },
+            {
+              "fieldLabel": "Binding",
+              "fieldType": "dropdown",
+              "requiredField": true,
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "app-10427-settlement-prod-vendor-api"
+                  },
+                  {
+                    "option": "app-20001-orders-nonprod-vendor-api"
+                  }
+                ]
+              }
+            },
+            {
+              "fieldLabel": "Request type",
+              "fieldType": "dropdown",
+              "requiredField": true,
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "Onboard"
+                  },
+                  {
+                    "option": "Offboard"
+                  }
+                ]
+              }
+            },
+            {
+              "fieldLabel": "Justification",
+              "fieldType": "textarea",
+              "requiredField": true,
+              "placeholder": "Why the access is needed and who rotates the credential"
+            },
+            {
+              "fieldLabel": "Credential owner",
+              "fieldType": "checkbox",
+              "requiredField": true,
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "I confirm the credential owner in the registry rotates this credential at the vendor"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "responseMode": "onReceived",
+        "options": {
+          "path": "vault-onboarding",
+          "appendAttribution": false,
+          "buttonLabel": "Submit request",
+          "respondWithOptions": {
+            "values": {
+              "respondWith": "text",
+              "formSubmittedText": "Request received. If it passes validation you will get an email asking you to confirm it."
+            }
+          }
+        }
+      },
+      "webhookId": "vault-onboarding-form"
+    },
+    {
+      "id": "2a231cea-3f65-56ff-a6d4-8eb0025828bb",
+      "name": "Vault login (validate)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://vault-1:8200/v1/auth/approle/login",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpCustomAuth"
+      },
+      "credentials": {
+        "httpCustomAuth": {
+          "id": "labvaultapprole1",
+          "name": "Vault AppRole n8n-onboarding"
+        }
+      }
+    },
+    {
+      "id": "0ec37e21-5685-54a0-805e-692bd1b4905c",
+      "name": "Read registry",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "http://vault-1:8200/v1/kv/data/platform/onboarding-bindings",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Vault-Token",
+              "value": "={{ $('Vault login (validate)').first().json.auth.client_token }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ae1a30f5-8654-5e6f-8e53-d14bc68e313e",
+      "name": "Check request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Validate the form against the binding registry (read from Vault KV).\n// Output: valid true/false. A rejection goes to the requester only if they are a listed\n// requester for some binding; otherwise to the platform team, so the form cannot be used\n// to send mail to arbitrary addresses.\nconst crypto = require('crypto');\nconst PLATFORM = 'platform@vault-lab.local';\nconst f = $('Request form').first().json;\nconst reg = $('Read registry').first().json.data.data;\nconst email = String(f['Your email'] || '').trim().toLowerCase();\nconst key = String(f['Binding'] || '');\nconst listed = Object.values(reg).some(b => (b.requester_emails || []).map(e => e.toLowerCase()).includes(email));\nconst stop = (reason) => [{ json: { valid: false, reason, binding_id: key, notify: listed ? email : PLATFORM } }];\n\nconst b = reg[key];\nif (!b) return stop(`Unknown binding ${key}`);\nif (!b.active) return stop(`Binding ${key} is not active`);\nconst dns = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;\nfor (const k of ['app_id', 'workload_key', 'cluster_id', 'k8s_namespace', 'service_account', 'secret_key']) {\n  if (!dns.test(b[k] || '')) return stop(`Registry value ${k} is not a DNS label; fix the registry`);\n}\nif (!['prod', 'nonprod'].includes(b.environment)) return stop('Registry environment must be prod or nonprod');\nif (!(b.requester_emails || []).map(e => e.toLowerCase()).includes(email)) {\n  return stop(`${email} is not allowed to request changes to ${key}`);\n}\nconst prod = b.environment === 'prod';\nconst owner = String(b.owner_email || '').toLowerCase();\nconst security = String(b.security_email || '').toLowerCase();\nif (!owner || (prod && !security)) return stop('The registry must name an owner, and a security reviewer for prod');\nconst people = prod ? [email, owner, security] : [email, owner];\nif (new Set(people).size !== people.length) return stop(`Requester, owner and security reviewer must be different people (${people.join(', ')})`);\n\nconst justification = String(f['Justification'] || '').trim();\nif (justification.length < 20) return stop('The justification is too short: say why the access is needed and who rotates the credential');\nif (/(api[_-]?key|secret|password|token)\\s*[:=]\\s*\\S{6,}|[A-Za-z0-9+\\/_-]{32,}|-----BEGIN/i.test(justification)) {\n  return stop('The justification looks like it contains a credential. Remove it, then rotate that credential.');\n}\nconst box = f['Credential owner'];\nif (!Array.isArray(box) || box.length === 0) return stop('Confirm the credential owner checkbox');\nconst requestType = String(f['Request type'] || '').toLowerCase();\nif (!['onboard', 'offboard'].includes(requestType)) return stop('Request type must be Onboard or Offboard');\n\nreturn [{ json: {\n  valid: true, requester: email, binding_id: key, request_type: requestType, b, prod, justification,\n  registry_sha256: crypto.createHash('sha256').update(JSON.stringify(b)).digest('hex'),\n} }];\n"
+      }
+    },
+    {
+      "id": "67973af7-a828-54e1-8b29-436533ca3017",
+      "name": "Request valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "7b1eca4e-3c21-5cf6-bdf2-c8f05505f212",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "9f9d0ae7-270f-518d-8db2-15c52537cca6",
+      "name": "Keycloak token",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://keycloak:8180/realms/lab/protocol/openid-connect/token",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "grant_type",
+              "value": "client_credentials"
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "labkeycloakcli01",
+          "name": "Keycloak vault-onboarding client"
+        }
+      }
+    },
+    {
+      "id": "91aeb147-4ec5-558d-aca6-f473d5819477",
+      "name": "Keycloak group",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        0
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "=http://keycloak:8180/admin/realms/lab/group-by-path{{ $('Check request').first().json.b.keycloak_group_path }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $json.access_token }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "8995f5c0-57e8-5a07-ad2e-8fc83cb60f3e",
+      "name": "Check group and snapshot",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// The Keycloak group must exist at the registered path. Then build the snapshot that the\n// approvers see, and its SHA-256.\nconst crypto = require('crypto');\nconst c = $('Check request').first().json;\nconst r = $input.first().json;              // full response: statusCode, body\nconst stop = (reason) => [{ json: { valid: false, reason, binding_id: c.binding_id, notify: c.requester } }];\nif (r.statusCode !== 200) return stop(`Keycloak group ${c.b.keycloak_group_path} was not found (HTTP ${r.statusCode})`);\nif (r.body.path !== c.b.keycloak_group_path) return stop(`Keycloak returned ${r.body.path}, the registry expects ${c.b.keycloak_group_path}`);\n\nconst b = c.b;\nconst snapshot = {\n  schema_version: 2,\n  request_id: $execution.id,\n  request_type: c.request_type,\n  requester: c.requester,\n  binding_id: c.binding_id,\n  app_id: b.app_id, workload_key: b.workload_key, environment: b.environment,\n  cluster_id: b.cluster_id, k8s_namespace: b.k8s_namespace,\n  service_account: b.service_account, secret_key: b.secret_key,\n  keycloak_group: { id: r.body.id, path: r.body.path, name: r.body.name },\n  owner_approver: b.owner_email,\n  security_reviewer: c.prod ? b.security_email : '',\n  justification: c.justification,\n};\nconst canonical = (v) => Array.isArray(v) ? '[' + v.map(canonical).join(',') + ']'\n  : (v && typeof v === 'object') ? '{' + Object.keys(v).sort().map(k => JSON.stringify(k) + ':' + canonical(v[k])).join(',') + '}'\n  : JSON.stringify(v);\nconst sha256 = crypto.createHash('sha256').update(canonical(snapshot)).digest('hex');\n\nconst summary = [\n  `Request:      ${c.request_type} ${c.binding_id} (request id ${$execution.id})`,\n  `Requester:    ${c.requester}`,\n  `Environment:  ${b.environment}`,\n  `Secret:       kv/apps/${b.app_id}/${b.workload_key}/${b.secret_key}`,\n  `People:       members of Keycloak group ${r.body.path} may create, read and update it`,\n  `Workload:     ServiceAccount ${b.k8s_namespace}/${b.service_account} on cluster ${b.cluster_id} may read it`,\n  `Approvers:    owner ${b.owner_email}` + (c.prod ? `, security ${b.security_email}` : ' (nonprod: no security review)'),\n  `Justification: ${c.justification}`,\n  ``,\n  `Snapshot SHA-256: ${sha256}`,\n].join('\\n');\nreturn [{ json: { valid: true, snapshot, sha256, summary } }];\n"
+      }
+    },
+    {
+      "id": "e357c23a-3e5a-510f-9625-49117d8ffd46",
+      "name": "Group valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1760,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "3082aed3-8466-5f18-8dcc-e2f38ddf1e55",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "749176c1-cde6-54ce-9f09-f9125d2cfd42",
+      "name": "Requester confirms",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        0,
+        220
+      ],
+      "parameters": {
+        "operation": "sendAndWait",
+        "fromEmail": "onboarding@vault-lab.local",
+        "toEmail": "={{ $('Check request').first().json.requester }}",
+        "subject": "=Confirm your Vault request: {{ $('Check request').first().json.binding_id }}",
+        "message": "=You (or someone using your address) asked for this. Confirm it was you.\n\n{{ $('Check group and snapshot').first().json.summary }}",
+        "responseType": "approval",
+        "approvalOptions": {
+          "values": {
+            "approvalType": "double",
+            "approveLabel": "Yes, I sent this",
+            "disapproveLabel": "No, this was not me"
+          }
+        },
+        "options": {
+          "appendAttribution": false,
+          "limitWaitTime": {
+            "values": {
+              "limitType": "afterTimeInterval",
+              "resumeAmount": 24,
+              "resumeUnit": "hours"
+            }
+          }
+        }
+      },
+      "credentials": {
+        "smtp": {
+          "id": "labmailpitsmtp01",
+          "name": "Mailpit SMTP"
+        }
+      },
+      "webhookId": "205c05da-54e6-5c7a-8947-60ffd721f7b7"
+    },
+    {
+      "id": "13b6a166-3035-5680-ab27-1daa92023e94",
+      "name": "Confirmed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        220,
+        220
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "ae692348-972e-5068-a22d-2f4c731028e3",
+              "leftValue": "={{ $json.data.approved }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "e98ff549-3d91-5c6d-a383-b5f469387763",
+      "name": "Owner approval",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        440,
+        220
+      ],
+      "parameters": {
+        "operation": "sendAndWait",
+        "fromEmail": "onboarding@vault-lab.local",
+        "toEmail": "={{ $('Check request').first().json.b.owner_email }}",
+        "subject": "=Approve Vault access: {{ $('Check request').first().json.binding_id }}",
+        "message": "=You are the application owner. Approve only if this access is needed.\n\n{{ $('Check group and snapshot').first().json.summary }}",
+        "responseType": "approval",
+        "approvalOptions": {
+          "values": {
+            "approvalType": "double",
+            "approveLabel": "Approve",
+            "disapproveLabel": "Decline"
+          }
+        },
+        "options": {
+          "appendAttribution": false,
+          "limitWaitTime": {
+            "values": {
+              "limitType": "afterTimeInterval",
+              "resumeAmount": 24,
+              "resumeUnit": "hours"
+            }
+          }
+        }
+      },
+      "credentials": {
+        "smtp": {
+          "id": "labmailpitsmtp01",
+          "name": "Mailpit SMTP"
+        }
+      },
+      "webhookId": "7ea86087-de6e-5d52-b0e7-90a00bfdcbff"
+    },
+    {
+      "id": "70a6dfdc-a694-588c-91cc-e541cd28975b",
+      "name": "Owner approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        220
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "5df8f1c3-dc57-5fa3-b734-e42335c8e3fa",
+              "leftValue": "={{ $json.data.approved }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a8f13b35-1987-5aba-8d27-ae9bf99fb859",
+      "name": "Production?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        220
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "f3920f7d-6304-5467-8b4c-4e89dbf81ee5",
+              "leftValue": "={{ $('Check request').first().json.prod }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "e92abecf-7b95-5bf2-920d-08c7ef285b22",
+      "name": "Security approval",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1100,
+        220
+      ],
+      "parameters": {
+        "operation": "sendAndWait",
+        "fromEmail": "onboarding@vault-lab.local",
+        "toEmail": "={{ $('Check request').first().json.b.security_email }}",
+        "subject": "=Security review, production Vault access: {{ $('Check request').first().json.binding_id }}",
+        "message": "=The owner approved. Production needs a second, independent approval.\n\n{{ $('Check group and snapshot').first().json.summary }}",
+        "responseType": "approval",
+        "approvalOptions": {
+          "values": {
+            "approvalType": "double",
+            "approveLabel": "Approve",
+            "disapproveLabel": "Decline"
+          }
+        },
+        "options": {
+          "appendAttribution": false,
+          "limitWaitTime": {
+            "values": {
+              "limitType": "afterTimeInterval",
+              "resumeAmount": 24,
+              "resumeUnit": "hours"
+            }
+          }
+        }
+      },
+      "credentials": {
+        "smtp": {
+          "id": "labmailpitsmtp01",
+          "name": "Mailpit SMTP"
+        }
+      },
+      "webhookId": "5bcad9bb-8f90-5597-a977-ad8a171a73d3"
+    },
+    {
+      "id": "25dc5888-4d82-5d04-a42d-79ac7af52ec5",
+      "name": "Security approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        220
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "354df032-fd51-5714-9851-44aa55ab0394",
+              "leftValue": "={{ $json.data.approved }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "a98e2b49-0982-5ac9-a052-5e1e5463e82f",
+      "name": "Vault login (provision)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        0,
+        440
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://vault-1:8200/v1/auth/approle/login",
+        "options": {},
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpCustomAuth"
+      },
+      "credentials": {
+        "httpCustomAuth": {
+          "id": "labvaultapprole1",
+          "name": "Vault AppRole n8n-onboarding"
+        }
+      }
+    },
+    {
+      "id": "b9481398-c318-5a4a-896b-29935454902a",
+      "name": "Re-read registry",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        220,
+        440
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "http://vault-1:8200/v1/kv/data/platform/onboarding-bindings",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Vault-Token",
+              "value": "={{ $('Vault login (provision)').first().json.auth.client_token }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "7cb10a05-9d50-5dcb-84d6-3d8b7b9c8226",
+      "name": "Recheck and render",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        440
+      ],
+      "parameters": {
+        "jsCode": "// After the approvals: the registry entry must be the one that was approved. Then work out\n// every name, policy and request body the provisioning steps send to Vault.\nconst crypto = require('crypto');\nconst c = $('Check request').first().json;\nconst g = $('Check group and snapshot').first().json;\nconst reg = $input.first().json.data.data;\nconst b = reg[c.binding_id];\nconst now = b ? crypto.createHash('sha256').update(JSON.stringify(b)).digest('hex') : '';\nif (now !== c.registry_sha256) {\n  return [{ json: { ok: false, binding_id: c.binding_id, notify: c.requester,\n    reason: 'The registry entry for this binding changed while the request was waiting for approval. Submit it again.' } }];\n}\nconst s = g.snapshot;\nconst name = `${s.app_id}-${s.workload_key}-${s.environment}`;         // app-10427-settlement-prod\nconst secret = `apps/${s.app_id}/${s.workload_key}/${s.secret_key}`;\nconst approvedBy = { owner: s.owner_approver, security: s.security_reviewer || 'not required (nonprod)' };\n\nconst editors_hcl = [\n  `# ${c.binding_id}, request ${s.request_id}, approved by ${approvedBy.owner}${s.security_reviewer ? ' and ' + s.security_reviewer : ''}`,\n  `path \"kv/data/${secret}\"     { capabilities = [\"create\", \"read\", \"update\"] }`,\n  `path \"kv/metadata/${secret}\" { capabilities = [\"read\"] }`, ''].join('\\n');\nconst runtime_hcl = [\n  `# ${c.binding_id}, request ${s.request_id}`,\n  `path \"kv/data/${secret}\" { capabilities = [\"read\"] }`, ''].join('\\n');\n\nconst done_text = [\n  `Approved and applied in Vault.`, ``, g.summary, ``,\n  `Created:`,\n  `  policies ${name}-editors and ${name}-runtime`,\n  `  external group ${s.keycloak_group.name}, alias on auth/oidc`,\n  `  Kubernetes role auth/k8s-${s.cluster_id}/role/${name}`, ``,\n  `Next:`,\n  `  1. A member of ${s.keycloak_group.path} logs in with OIDC and writes api_key to kv/${secret}.`,\n  `  2. The app's Pod uses ServiceAccount ${s.service_account} in namespace ${s.k8s_namespace} with`,\n  `     annotations vault.hashicorp.com/role: ${name} and auth-path auth/k8s-${s.cluster_id}.`,\n].join('\\n');\nconst offboard_text = [\n  `Offboarding applied in Vault.`, ``, g.summary, ``,\n  `Removed: Kubernetes role ${name}, group ${s.keycloak_group.name} and its alias, policies ${name}-editors and ${name}-runtime.`,\n  `Not removed: the secret data at kv/${secret}, and tokens already issued.`,\n  `Revoke existing tokens of former members (vault token revoke -accessor, or disable the entity), and rotate the credential at the vendor.`,\n].join('\\n');\n\nreturn [{ json: {\n  ok: true, request_type: s.request_type, binding_id: c.binding_id, requester: c.requester, owner: s.owner_approver,\n  cluster_id: s.cluster_id, group: s.keycloak_group.name,\n  editors_policy: `${name}-editors`, runtime_policy: `${name}-runtime`, editors_hcl, runtime_hcl,\n  k8s_role: name,\n  k8s_role_body: {\n    bound_service_account_names: [s.service_account],\n    bound_service_account_namespaces: [s.k8s_namespace],\n    audience: 'vault', alias_name_source: 'serviceaccount_name',\n    token_policies: [`${name}-runtime`], token_ttl: 900, token_max_ttl: 3600,\n  },\n  metadata: {\n    binding_id: c.binding_id, request_id: String(s.request_id), requester: s.requester,\n    approved_owner: approvedBy.owner, approved_security: approvedBy.security,\n    snapshot_sha256: g.sha256, keycloak_group_id: s.keycloak_group.id, managed_by: 'n8n vault-onboarding',\n  },\n  done_text, offboard_text,\n} }];\n"
+      }
+    },
+    {
+      "id": "d165fe07-2141-5c69-800d-0c326a60c247",
+      "name": "Still valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        440
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "7381c50b-d2fd-5f26-814f-bb2f331e55e7",
+              "leftValue": "={{ $json.ok }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "0c176273-9ade-5f4d-8515-a4cba375cf1d",
+      "name": "Onboard?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        440
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "6e43e6f6-66c6-55b4-abdc-a9802b10d44c",
+              "leftValue": "={{ $json.request_type === 'onboard' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "eb28af33-5516-5d71-8347-3aaceb74dbe0",
+      "name": "Write editors policy",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        440
+      ],
+      "parameters": {
+        "method": "PUT",
+        "url": "=http://vault-1:8200/v1/sys/policies/acl/{{ $('Recheck and render').first().json.editors_policy }}",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Vault-Token",
+              "value": "={{ $('Vault login (provision)').first().json.auth.client_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ policy: $('Recheck and render').first().json.editors_hcl }) }}"
+      }
+    },
+    {
+      "id": "37031ab4-9213-5ec1-92cc-8054a811f147",
+      "name": "Write runtime policy",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        440
+      ],
+      "parameters": {
+        "method": "PUT",
+        "url": "=http://vault-1:8200/v1/sys/policies/acl/{{ $('Recheck and render').first().json.runtime_policy }}",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Vault-Token",
+              "value": "={{ $('Vault login (provision)').first().json.auth.client_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ policy: $('Recheck and render').first().json.runtime_hcl }) }}"
+      }
+    },
+    {
+      "id": "a1cc37fc-c64b-572a-b861-49c6d7dee8dd",
+      "name": "Find OIDC mount",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        440
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "http://vault-1:8200/v1/sys/auth",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Vault-Token",
+              "value": "={{ $('Vault login (provision)').first().json.auth.client_token }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "5692f6c4-c87a-57a7-a233-8bf58b62bc26",
+      "name": "Create or update group",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        440
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://vault-1:8200/v1/identity/group/name/{{ $('Recheck and render').first().json.group }}",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Vault-Token",
+              "value": "={{ $('Vault login (provision)').first().json.auth.client_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ type: 'external', policies: [$('Recheck and render').first().json.editors_policy], metadata: $('Recheck and render').first().json.metadata }) }}"
+      }
+    },
+    {
+      "id": "d242dbdd-c67d-549d-ad85-e5ee6eac5be4",
+      "name": "Read group",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1980,
+        440
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "=http://vault-1:8200/v1/identity/group/name/{{ $('Recheck and render').first().json.group }}",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Vault-Token",
+              "value": "={{ $('Vault login (provision)').first().json.auth.client_token }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "695b2f53-e7f7-548d-8b4a-9837eccf56a5",
+      "name": "Alias missing?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        2200,
+        440
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "153a69f7-09f5-5cf9-84c2-b5219e30a5b4",
+              "leftValue": "={{ !$json.data.alias || $json.data.alias.name !== $('Recheck and render').first().json.group }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "14d5a17a-162c-599c-b5e4-ed08ab153845",
+      "name": "Create group alias",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2420,
+        440
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "http://vault-1:8200/v1/identity/group-alias",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Vault-Token",
+              "value": "={{ $('Vault login (provision)').first().json.auth.client_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ name: $('Recheck and render').first().json.group, canonical_id: $('Read group').first().json.data.id, mount_accessor: $('Find OIDC mount').first().json.data['oidc/'].accessor }) }}"
+      }
+    },
+    {
+      "id": "99debb45-8a60-5fb9-abb8-d9c66d55485a",
+      "name": "Write Kubernetes role",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        440
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=http://vault-1:8200/v1/auth/k8s-{{ $('Recheck and render').first().json.cluster_id }}/role/{{ $('Recheck and render').first().json.k8s_role }}",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Vault-Token",
+              "value": "={{ $('Vault login (provision)').first().json.auth.client_token }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Recheck and render').first().json.k8s_role_body) }}"
+      }
+    },
+    {
+      "id": "75bcd5f2-9ad2-5abd-9b78-d2b6013b5c93",
+      "name": "Email: access ready",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        2860,
+        440
+      ],
+      "parameters": {
+        "fromEmail": "onboarding@vault-lab.local",
+        "toEmail": "={{ $('Recheck and render').first().json.requester }}, {{ $('Recheck and render').first().json.owner }}",
+        "subject": "=Vault access ready: {{ $('Recheck and render').first().json.binding_id }}",
+        "emailFormat": "text",
+        "text": "={{ $('Recheck and render').first().json.done_text }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "smtp": {
+          "id": "labmailpitsmtp01",
+          "name": "Mailpit SMTP"
+        }
+      },
+      "webhookId": "7f67c140-fa6e-58ef-b91f-1026f8f33bd9"
+    },
+    {
+      "id": "6bebb2e1-24fd-55d0-9bdf-ad257fd99809",
+      "name": "Delete Kubernetes role",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        660
+      ],
+      "parameters": {
+        "method": "DELETE",
+        "url": "=http://vault-1:8200/v1/auth/k8s-{{ $('Recheck and render').first().json.cluster_id }}/role/{{ $('Recheck and render').first().json.k8s_role }}",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Vault-Token",
+              "value": "={{ $('Vault login (provision)').first().json.auth.client_token }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "1e1f7a46-b14b-51d7-950b-a7e82fda364d",
+      "name": "Delete group",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        660
+      ],
+      "parameters": {
+        "method": "DELETE",
+        "url": "=http://vault-1:8200/v1/identity/group/name/{{ $('Recheck and render').first().json.group }}",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Vault-Token",
+              "value": "={{ $('Vault login (provision)').first().json.auth.client_token }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ada3385a-418b-54c5-8b4e-83b75cbc6859",
+      "name": "Delete editors policy",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1540,
+        660
+      ],
+      "parameters": {
+        "method": "DELETE",
+        "url": "=http://vault-1:8200/v1/sys/policies/acl/{{ $('Recheck and render').first().json.editors_policy }}",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Vault-Token",
+              "value": "={{ $('Vault login (provision)').first().json.auth.client_token }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "a0061a55-a833-5d11-b252-29c1fbe65110",
+      "name": "Delete runtime policy",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1760,
+        660
+      ],
+      "parameters": {
+        "method": "DELETE",
+        "url": "=http://vault-1:8200/v1/sys/policies/acl/{{ $('Recheck and render').first().json.runtime_policy }}",
+        "options": {},
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Vault-Token",
+              "value": "={{ $('Vault login (provision)').first().json.auth.client_token }}"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "abd7be56-a241-5133-ac24-2e1ec9c303cb",
+      "name": "Email: access removed",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1980,
+        660
+      ],
+      "parameters": {
+        "fromEmail": "onboarding@vault-lab.local",
+        "toEmail": "={{ $('Recheck and render').first().json.requester }}, {{ $('Recheck and render').first().json.owner }}",
+        "subject": "=Vault access removed: {{ $('Recheck and render').first().json.binding_id }}",
+        "emailFormat": "text",
+        "text": "={{ $('Recheck and render').first().json.offboard_text }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "smtp": {
+          "id": "labmailpitsmtp01",
+          "name": "Mailpit SMTP"
+        }
+      },
+      "webhookId": "cdc4aa81-61b0-59dc-a4d0-41fa7981e7e6"
+    },
+    {
+      "id": "47c553da-d62f-58d8-b16b-8bc38b66d8a8",
+      "name": "Email: request stopped",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        1320,
+        880
+      ],
+      "parameters": {
+        "fromEmail": "onboarding@vault-lab.local",
+        "toEmail": "={{ $json.notify }}",
+        "subject": "=Vault request stopped: {{ $json.binding_id || 'unknown binding' }}",
+        "emailFormat": "text",
+        "text": "=The request was stopped.\n\nReason: {{ $json.reason }}\n\nRequest id: {{ $execution.id }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "credentials": {
+        "smtp": {
+          "id": "labmailpitsmtp01",
+          "name": "Mailpit SMTP"
+        }
+      },
+      "webhookId": "82df4117-0016-5869-b6d9-b9f056caa333"
+    },
+    {
+      "id": "4f2b94a1-38b1-5476-94d4-a4afd30b1977",
+      "name": "Reason: invalid",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        0,
+        880
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: { ...$json } }];"
+      }
+    },
+    {
+      "id": "58f800a1-c9d1-53e5-8753-03364f89960e",
+      "name": "Reason: group check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        880
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: { ...$json } }];"
+      }
+    },
+    {
+      "id": "aa3c0d67-055a-50d5-b2bb-d511dc4e6c6e",
+      "name": "Reason: requester denied",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        880
+      ],
+      "parameters": {
+        "jsCode": "const c = $('Check request').first().json;\nreturn [{ json: { notify: 'platform@vault-lab.local', binding_id: c.binding_id, reason: \"The requester said they did not send this request, or did not confirm it in time.\" } }];"
+      }
+    },
+    {
+      "id": "0b93fb82-9c95-51c7-ba86-d4fff97163c9",
+      "name": "Reason: owner declined",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        880
+      ],
+      "parameters": {
+        "jsCode": "const c = $('Check request').first().json;\nreturn [{ json: { notify: c.requester, binding_id: c.binding_id, reason: \"The application owner declined, or did not answer in time.\" } }];"
+      }
+    },
+    {
+      "id": "ba5f43c0-8807-584a-ab87-08c012a52a18",
+      "name": "Reason: security declined",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        880
+      ],
+      "parameters": {
+        "jsCode": "const c = $('Check request').first().json;\nreturn [{ json: { notify: c.requester, binding_id: c.binding_id, reason: \"Security declined, or did not answer in time.\" } }];"
+      }
+    },
+    {
+      "id": "d0e75de5-1714-59c8-b577-759c91177eb1",
+      "name": "Reason: changed",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        880
+      ],
+      "parameters": {
+        "jsCode": "return [{ json: { ...$json } }];"
+      }
+    },
+    {
+      "id": "add09ac6-6e8d-56c4-b0a0-72fe4eae612d",
+      "name": "Note 1",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        -70
+      ],
+      "parameters": {
+        "content": "## Intake and validation: registry in Vault KV, Keycloak group lookup",
+        "height": 200,
+        "width": 2020,
+        "color": 7
+      }
+    },
+    {
+      "id": "0f3c3fbd-821e-5ebf-8c88-2344c572dbd5",
+      "name": "Note 2",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        150
+      ],
+      "parameters": {
+        "content": "## Approvals by email: requester confirms, owner, security (prod only)",
+        "height": 200,
+        "width": 1580,
+        "color": 7
+      }
+    },
+    {
+      "id": "b45b3609-27c3-5f2c-9131-12a4a38707b3",
+      "name": "Note 3",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        370
+      ],
+      "parameters": {
+        "content": "## Provisioning with the n8n-onboarding AppRole (names limited to app-*)",
+        "height": 200,
+        "width": 3120,
+        "color": 7
+      }
+    },
+    {
+      "id": "92260e3e-308e-509e-a0bc-d204747d3648",
+      "name": "Note 4",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        590
+      ],
+      "parameters": {
+        "content": "## Offboarding",
+        "height": 200,
+        "width": 2240,
+        "color": 7
+      }
+    },
+    {
+      "id": "b29220fa-bcbf-5bfe-aa20-6ec8d697536f",
+      "name": "Note 5",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        810
+      ],
+      "parameters": {
+        "content": "## Stop paths: one email with the reason",
+        "height": 200,
+        "width": 1580,
+        "color": 7
+      }
+    }
+  ],
+  "connections": {
+    "Request form": {
+      "main": [
+        [
+          {
+            "node": "Vault login (validate)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Vault login (validate)": {
+      "main": [
+        [
+          {
+            "node": "Read registry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read registry": {
+      "main": [
+        [
+          {
+            "node": "Check request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check request": {
+      "main": [
+        [
+          {
+            "node": "Request valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Keycloak token": {
+      "main": [
+        [
+          {
+            "node": "Keycloak group",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Keycloak group": {
+      "main": [
+        [
+          {
+            "node": "Check group and snapshot",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check group and snapshot": {
+      "main": [
+        [
+          {
+            "node": "Group valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request valid?": {
+      "main": [
+        [
+          {
+            "node": "Keycloak token",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reason: invalid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Group valid?": {
+      "main": [
+        [
+          {
+            "node": "Requester confirms",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reason: group check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Requester confirms": {
+      "main": [
+        [
+          {
+            "node": "Confirmed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirmed?": {
+      "main": [
+        [
+          {
+            "node": "Owner approval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reason: requester denied",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Owner approval": {
+      "main": [
+        [
+          {
+            "node": "Owner approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Owner approved?": {
+      "main": [
+        [
+          {
+            "node": "Production?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reason: owner declined",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Production?": {
+      "main": [
+        [
+          {
+            "node": "Security approval",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Vault login (provision)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Security approval": {
+      "main": [
+        [
+          {
+            "node": "Security approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Security approved?": {
+      "main": [
+        [
+          {
+            "node": "Vault login (provision)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reason: security declined",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Vault login (provision)": {
+      "main": [
+        [
+          {
+            "node": "Re-read registry",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Re-read registry": {
+      "main": [
+        [
+          {
+            "node": "Recheck and render",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recheck and render": {
+      "main": [
+        [
+          {
+            "node": "Still valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Still valid?": {
+      "main": [
+        [
+          {
+            "node": "Onboard?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reason: changed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write editors policy": {
+      "main": [
+        [
+          {
+            "node": "Write runtime policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write runtime policy": {
+      "main": [
+        [
+          {
+            "node": "Find OIDC mount",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find OIDC mount": {
+      "main": [
+        [
+          {
+            "node": "Create or update group",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create or update group": {
+      "main": [
+        [
+          {
+            "node": "Read group",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read group": {
+      "main": [
+        [
+          {
+            "node": "Alias missing?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create group alias": {
+      "main": [
+        [
+          {
+            "node": "Write Kubernetes role",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Kubernetes role": {
+      "main": [
+        [
+          {
+            "node": "Email: access ready",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Onboard?": {
+      "main": [
+        [
+          {
+            "node": "Write editors policy",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Delete Kubernetes role",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alias missing?": {
+      "main": [
+        [
+          {
+            "node": "Create group alias",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Write Kubernetes role",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete Kubernetes role": {
+      "main": [
+        [
+          {
+            "node": "Delete group",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete group": {
+      "main": [
+        [
+          {
+            "node": "Delete editors policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete editors policy": {
+      "main": [
+        [
+          {
+            "node": "Delete runtime policy",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Delete runtime policy": {
+      "main": [
+        [
+          {
+            "node": "Email: access removed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reason: invalid": {
+      "main": [
+        [
+          {
+            "node": "Email: request stopped",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reason: group check": {
+      "main": [
+        [
+          {
+            "node": "Email: request stopped",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reason: requester denied": {
+      "main": [
+        [
+          {
+            "node": "Email: request stopped",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reason: owner declined": {
+      "main": [
+        [
+          {
+            "node": "Email: request stopped",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reason: security declined": {
+      "main": [
+        [
+          {
+            "node": "Email: request stopped",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reason: changed": {
+      "main": [
+        [
+          {
+            "node": "Email: request stopped",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all"
+  },
+  "pinData": {},
+  "active": false,
+  "id": "vaultonboarding1",
+  "tags": []
+}

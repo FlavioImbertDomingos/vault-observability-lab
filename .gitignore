@@ -21,3 +21,5 @@ terraform/lab/tfplan
 *.tfplan
 # a runner installed by hand from the GitHub page (never commit: holds runner credentials)
 actions-runner/
+# installer packages downloaded for the host agent (binary, never commit)
+*.pkg

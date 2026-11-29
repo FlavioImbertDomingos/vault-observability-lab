@@ -30,8 +30,11 @@ Started by optional profiles:
 | `wazuh-agent-vaultb-1/2/3` | `./lab.sh multicloud up` | none | Agents for the second cluster. |
 | `tfstate` | `./lab.sh iac up` | 127.0.0.1:5433 | Postgres that holds the Terraform state for `terraform/lab`. |
 | `gh-runner` | `./lab.sh iac up` | none | Self-hosted GitHub Actions runner. Its jobs log in to Vault with GitHub OIDC tokens. See [iac.md](iac.md). |
+| `n8n` | `./lab.sh n8n up` | 5678 | Onboarding form and workflow. Logs in to Vault with the AppRole `n8n-onboarding` and creates `app-*` policies, groups and Kubernetes roles. See [onboarding-flow.md](onboarding-flow.md). |
+| `mailpit` | `./lab.sh n8n up` | 8025 | Catches every email the workflow sends, approval buttons included. Nothing leaves the machine. |
+| `vault-lab-01-control-plane` | `./lab.sh k8s up` | none | The kind Kubernetes cluster (not part of the Compose project). The Vault containers join its `kind` network. |
 
-Who sends requests to Vault: `vault-init`, `loadgen` (and `loadgen-b`), `prometheus` (metrics only), `gh-runner` jobs, `keycloak` (never: Vault calls Keycloak, not the other way round), and you, from the CLI, the UI or `./lab.sh`. The Wazuh containers, `grafana`, `audit-rotate` and `tfstate` never call Vault.
+Who sends requests to Vault: `vault-init`, `loadgen` (and `loadgen-b`), `prometheus` (metrics only), `gh-runner` jobs, `n8n` (AppRole `n8n-onboarding`), Vault Agents in the kind cluster, `keycloak` (never: Vault calls Keycloak, not the other way round), and you, from the CLI, the UI or `./lab.sh`. The Wazuh containers, `grafana`, `audit-rotate` and `tfstate` never call Vault.
 
 ## Which container has this IP?
 
@@ -106,3 +109,14 @@ docker compose restart loadgen
 ```
 
 If the lookup succeeds, the cause is something else: compare the raw audit entry (`docker compose exec vault-1 tail -n 50 /vault/logs/audit.log`) with the request `loadgen.sh` makes.
+
+## Example: a name that points at two containers
+
+The n8n workflow failed on its first Vault call with `ECONNREFUSED`, while Prometheus scraped `vault-1:8200` without errors. Looking the name up from inside n8n showed two addresses:
+
+```bash
+docker compose exec n8n node -e 'require("dns").lookup("vault-1",{all:true},(e,a)=>console.log(e||a))'
+# [ { address: '172.18.0.12' }, { address: '172.18.0.6' } ]
+```
+
+`172.18.0.6` was `vault-1`; `172.18.0.12` was `wazuh-agent-vault-1`, which had `hostname: vault-1` so that it looked like an agent on the Vault server. Docker's DNS answers a container's hostname as well as its service name, so the name `vault-1` matched both. Clients that pick an address at random sometimes landed on the agent, where nothing listens on 8200. The agents now use `hostname: agent-vault-N`; their names in Wazuh still come from `WAZUH_AGENT_NAME`. Keep hostnames unique on a Compose network.
