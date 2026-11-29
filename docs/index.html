@@ -6,7 +6,7 @@
 <title>Vault observability lab: 3D architecture</title>
 <style>
   :root { --bg:#0b0f17; --panel:#121826; --line:#243047; --text:#dbe4f3; --muted:#8a98b3;
-          --vault:#ffd814; --metrics:#4da3ff; --logs:#ff8a3d; --req:#3ddc97; }
+          --vault:#ffd814; --metrics:#4da3ff; --logs:#ff8a3d; --req:#3ddc97; --idp:#b57cff; --k8s:#22d3ee; --mail:#ff6ec7; }
   * { box-sizing: border-box; }
   html, body { margin:0; height:100%; background:var(--bg); color:var(--text);
                font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; }
@@ -15,7 +15,10 @@
            background:linear-gradient(var(--bg), rgba(11,15,23,0)); }
   header h1 { margin:0; font-size:20px; font-weight:650; }
   header p { margin:2px 0 0; color:var(--muted); max-width:720px; }
-  .toolbar { position:fixed; left:22px; bottom:22px; display:flex; gap:8px; flex-wrap:wrap; max-width:60vw; }
+  .toolbar { position:fixed; left:22px; bottom:22px; display:flex; gap:8px; flex-wrap:wrap; max-width:62vw; }
+  #info ol { padding-left:20px; margin:6px 0; }
+  #info li.now { color:#fff; font-weight:600; }
+  #info li.done { color:var(--muted); }
   button { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:8px;
            padding:8px 12px; font:inherit; cursor:pointer; }
   button:hover { border-color:#3b4d70; }
@@ -45,17 +48,19 @@
 <div id="scene"></div>
 <header>
   <h1>Vault observability lab</h1>
-  <p>Three Vault nodes on Raft, watched by Prometheus and Grafana for metrics and by Wazuh for audit and server logs. Drag to rotate, scroll to zoom, click a component.</p>
+  <p>Three Vault nodes on Raft, watched by Prometheus, Grafana and Wazuh, with Keycloak logins, an n8n onboarding flow and a Kubernetes app reading its secret. Drag to rotate, scroll to zoom, click a component.</p>
 </header>
 <nav class="docs">
-  <a href="access.md">Access</a><a href="architecture.md">Architecture</a><a href="metrics.md">Metrics</a><a href="siem.md">SIEM</a><a href="upgrades.md">Upgrades</a><a href="multicloud.md">Multi-cloud</a>
-  <a href="exercises.md">Exercises</a>
+  <a href="containers.md">Containers</a><a href="architecture.md">Architecture</a><a href="metrics.md">Metrics</a><a href="siem.md">SIEM</a><a href="oidc.md">OIDC</a>
+  <a href="onboarding-flow.md">Onboarding</a><a href="iac.md">IaC</a><a href="exercises.md">Exercises</a>
 </nav>
 <aside id="info"></aside>
 <div class="toolbar">
   <button id="flows" class="on">Data flows</button>
   <button id="failover">Simulate failover</button>
   <button id="incident">Simulate incident</button>
+  <button id="onboard">Simulate onboarding</button>
+  <button id="intruder">Simulate intruder</button>
   <button id="spin">Auto-rotate</button>
   <button id="reset">Reset view</button>
 </div>
@@ -64,6 +69,9 @@
   <div><i style="background:var(--vault)"></i>Raft replication</div>
   <div><i style="background:var(--metrics)"></i>metrics (pull)</div>
   <div><i style="background:var(--logs)"></i>audit and server logs</div>
+  <div><i style="background:var(--idp)"></i>identity (OIDC, group lookup)</div>
+  <div><i style="background:var(--mail)"></i>approval email</div>
+  <div><i style="background:var(--k8s)"></i>Kubernetes (TokenReview)</div>
 </div>
 
 <script type="module">
@@ -72,25 +80,37 @@ import { OrbitControls } from './vendor/OrbitControls.js';
 import { CSS2DRenderer, CSS2DObject } from './vendor/CSS2DRenderer.js';
 
 const C = { vault:0xffd814, standby:0xb59a12, metrics:0x4da3ff, logs:0xff8a3d, req:0x3ddc97,
-            grafana:0xf46800, prom:0xe6522c, wazuh:0x3595f9, client:0x8a98b3, alert:0xff3d5a };
+            grafana:0xf46800, prom:0xe6522c, wazuh:0x3595f9, client:0x8a98b3, alert:0xff3d5a,
+            idp:0xb57cff, k8s:0x22d3ee, mail:0xff6ec7, ok:0x3ddc97, n8n:0xea4b71, kc:0x6f8cff };
 
 const INFO = {
-  'vault-1': { tag:'hashicorp/vault:1.19.5 · port 8200', html:`
+  'vault-1': { tag:'hashicorp/vault:1.20.4 · port 8200', html:`
     <p>One of three Vault servers using Integrated Storage (Raft). One node is <b>active</b>, the others are standbys that forward requests to it.</p>
     <ul><li>Config: <code>vault/config/vault.hcl</code> + <code>vault/nodes/vault-1.hcl</code></li>
-    <li>Metrics: <code>/v1/sys/metrics?format=prometheus</code></li>
-    <li>Audit log and JSON server log on the shared volume</li></ul>
+    <li>Auth methods: token, userpass, AppRole, OIDC (Keycloak), JWT (GitHub Actions), Kubernetes (<code>auth/k8s-lab-01</code>)</li>
+    <li>Secrets engines: KV v2 (<code>secret/</code>, <code>kv/</code>), transit, a rate-limited <code>noisy/</code> mount</li>
+    <li>Metrics: <code>/v1/sys/metrics?format=prometheus</code>; audit and server logs on its own volume</li></ul>
     <p>Try: <code>docker compose stop vault-1</code> and watch the active node move.</p>` },
-  'vault-2': { tag:'hashicorp/vault:1.19.5 · port 8210', html:`<p>Raft voter. Joins vault-1 with <code>retry_join</code> on first unseal. Answers metrics even as a standby because the listener sets <code>unauthenticated_metrics_access</code>.</p>` },
-  'vault-3': { tag:'hashicorp/vault:1.19.5 · port 8220', html:`<p>Raft voter. With three voters the cluster keeps quorum when one node fails (autopilot fault tolerance = 1).</p>` },
-  'loadgen': { tag:'shell loop · every 3 s', html:`<p>Background traffic: userpass and AppRole logins, KV reads and writes, transit encrypt/decrypt, short-lived child tokens, an occasional wrong password, a forbidden read and a burst against the rate-limited mount.</p>` },
+  'vault-2': { tag:'hashicorp/vault:1.20.4 · port 8210', html:`<p>Raft voter. Joins vault-1 with <code>retry_join</code> on first unseal. Answers metrics even as a standby because the listener sets <code>unauthenticated_metrics_access</code>.</p>` },
+  'vault-3': { tag:'hashicorp/vault:1.20.4 · port 8220', html:`<p>Raft voter. With three voters the cluster keeps quorum when one node fails (autopilot fault tolerance = 1).</p>` },
+  'loadgen': { tag:'shell loop · every 3 s', html:`<p>Background traffic: userpass and AppRole logins, KV reads and writes, transit encrypt/decrypt, short-lived child tokens, plus errors on purpose: a wrong password every 60 rounds, a forbidden read every 20, a burst against the rate-limited mount every 120.</p>` },
   'incident.sh': { tag:'./lab.sh incident', html:`<p>Simulated attack: brute force (and lockout), root token use, a new root token, generate-root and rekey attempts, a policy change, repeated permission denied.</p>` },
-  'Prometheus': { tag:'prometheus v3.16.0 · port 9090', html:`<p>Scrapes every Vault node every 15 s and evaluates 11 alert rules based on HashiCorp's monitoring guidance: sealed node, no active node, leadership lost, Raft fault tolerance, audit failures, root token created, latency, GC pause, lease count, 429s.</p><p><code>prometheus/rules/vault-alerts.yml</code></p>` },
+  'Prometheus': { tag:'prometheus v3.16.0 · port 9090', html:`<p>Scrapes every Vault node every 15 s and evaluates 11 alert rules: sealed node, no active node, leadership lost, Raft fault tolerance, audit failures, root token created, latency, GC pause, lease count, 429s.</p><p><code>prometheus/rules/vault-alerts.yml</code></p>` },
   'Grafana': { tag:'grafana 13.2.6 · port 3000', html:`<p>"Vault overview" dashboard, provisioned automatically: cluster health, requests, usage and capacity, Raft storage and runtime. 42 panels.</p><p><code>grafana/build_dashboard.py</code> generates the JSON.</p>` },
-  'Shared volume': { tag:'docker volume vault-audit', html:`<p>Holds <code>audit.log</code> (file audit device, JSON, mode 0640) and <code>vault-1..3.log</code> (server logs, JSON). A sidecar rotates the audit log at 200 MB.</p><p>Some events, such as rekey, never reach the audit log because those endpoints are unauthenticated. The server log catches them.</p>` },
-  'Wazuh manager': { tag:'wazuh-manager 4.14.10', html:`<p>Reads the audit and server logs as JSON and applies 20 custom rules (1001xx audit, 1002xx server): failed logins (userpass and OIDC), brute force, lockout, permission denied, 429s, root token use and issuance, privileged endpoints, audit/policy/mount changes, sealed node, leader change.</p><p><code>wazuh/rules/vault_rules.xml</code></p>` },
+  'Log volumes': { tag:'vault-1-logs · vault-2-logs · vault-3-logs', html:`<p>Each node writes <code>audit.log</code> (file audit device, JSON) and its JSON server log to its own volume, as on separate servers. A sidecar truncates audit logs above 200 MB.</p><p>Some events, such as rekey, never reach the audit log because those endpoints are unauthenticated. The server log catches them.</p>` },
+  'Wazuh agents': { tag:'wazuh-agent 4.14.10 · one per node', html:`<p>One agent per Vault node reads that node's log volume read-only and ships it to the manager on 1514/tcp, like an agent installed on each Vault VM.</p><p>Hostnames are <code>agent-vault-N</code>: with <code>hostname: vault-1</code>, Docker DNS answered "vault-1" with two containers and n8n reached the agent instead of Vault (found on macOS).</p>` },
+  'Wazuh manager': { tag:'wazuh-manager 4.14.10 · ports 1514, 1515', html:`<p>Applies 20 custom rules (1001xx audit, 1002xx server): failed logins (userpass and OIDC), brute force, lockout, permission denied, 429s, root token use and issuance, privileged endpoints, audit/policy/mount changes, sealed node, leader change.</p><p><code>wazuh/rules/vault_rules.xml</code></p>` },
   'Wazuh indexer': { tag:'wazuh-indexer 4.14.10 (OpenSearch)', html:`<p>Stores alerts. Normal traffic is decoded at level 0 and never indexed, so only findings take space.</p>` },
-  'Wazuh dashboard': { tag:'wazuh-dashboard 4.14.10 · port 8443', html:`<p>Threat Hunting plus the imported "Vault SIEM" dashboard: headline counts, timeline by rule, levels, identities, paths, failed logins by source, server log findings, event list.</p>` },
+  'Wazuh dashboard': { tag:'wazuh-dashboard 4.14.10 · port 8443', html:`<p>Threat Hunting plus the "Vault SIEM" dashboard: headline counts, timeline by rule, levels, identities, paths, failed logins by source, server log findings, event list.</p>` },
+  'Keycloak': { tag:'keycloak 26.4 · port 8180 · ./lab.sh oidc up', html:`<p>OIDC identity provider for people (realm <code>lab</code>). Group membership becomes the <code>groups</code> claim; Vault maps each value to an external group through an alias.</p><ul><li><code>vault-admins</code>, <code>vault-readers</code> (olivia, oscar)</li><li><code>vault-apps/app-10427-settlement-prod-editors</code> (alice)</li><li>Read-only client <code>vault-onboarding</code> for group lookups</li></ul><p>No group, no claim: Vault refuses the login.</p>` },
+  'n8n': { tag:'n8n 2.49.8 · port 5678 · ./lab.sh n8n up', html:`<p>The onboarding workflow: request form, checks against a registry in Vault KV and against Keycloak, approval emails (requester, owner, security for prod), then Vault provisioning with AppRole <code>n8n-onboarding</code>, which may only create objects named <code>app-*</code>.</p><p><code>n8n/build-workflow.py</code> · <a href="onboarding-flow.md">onboarding-flow.md</a></p>` },
+  'Mailpit': { tag:'mailpit 1.34 · port 8025', html:`<p>Catches every email the workflow sends, approval buttons included. Nothing leaves the machine.</p><p>n8n ignores approval clicks from bots (curl, mail scanners): only a browser can approve.</p>` },
+  'API server': { tag:'kind cluster vault-lab-01 · ./lab.sh k8s up', html:`<p>Kubernetes control plane in one Docker container. Vault calls its <b>TokenReview</b> API, as the reviewer account <code>vault/vault-auth</code>, to learn which ServiceAccount and namespace a Pod's token belongs to.</p><p>The Vault containers join the <code>kind</code> network to reach it.</p>` },
+  'Agent Injector': { tag:'hashicorp/vault-k8s via Helm', html:`<p>A mutating webhook. Pods with <code>vault.hashicorp.com/*</code> annotations get an init container (logs in, writes the file) and a sidecar (renews, re-renders every 30 s).</p>` },
+  'settlement-api': { tag:'namespace payments-settlement · ServiceAccount settlement-api', html:`<p>The demo app. Its Agent logs in to <code>auth/k8s-lab-01</code> with role <code>app-10427-settlement-prod</code> and reads <code>kv/apps/app-10427/settlement/vendor-api</code> with the runtime policy.</p><p>Tested on macOS: <code>vendor-api=vendor-key-v1</code>, then v2 eight seconds after alice saved it.</p>` },
+  'intruder': { tag:'namespace intruder · ServiceAccount settlement-api', html:`<p>Same Deployment, same ServiceAccount <b>name</b>, wrong namespace. Vault refuses it:</p><p><code>Code: 403 · namespace not authorized</code></p><p>The name is not the identity; TokenReview tells Vault the real namespace.</p>` },
+  'GitHub runner': { tag:'actions-runner 2.338.2 · ./lab.sh iac up', html:`<p>Self-hosted runner for the pull-request pipeline. Jobs log in to Vault with GitHub OIDC tokens (<code>auth/jwt-github</code>): plan on every pull request, apply only from <code>main</code> after the <code>lab</code> environment approval.</p>` },
+  'Terraform state': { tag:'postgres 17 · backend "pg"', html:`<p>State and locking for <code>terraform/lab</code>. Secret values stay out of it: ephemeral resources and write-only arguments.</p>` },
 };
 
 // ---------------------------------------------------------------- renderer
@@ -106,14 +126,14 @@ host.appendChild(labels.domElement);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x0b0f17);
-scene.fog = new THREE.Fog(0x0b0f17, 60, 140);
+scene.fog = new THREE.Fog(0x0b0f17, 90, 190);
 const camera = new THREE.PerspectiveCamera(42, innerWidth / innerHeight, 0.1, 500);
-const HOME = new THREE.Vector3(14, 38, 50);
-const TARGET = new THREE.Vector3(3, 0, 3);
+const HOME = new THREE.Vector3(16, 62, 74);
+const TARGET = new THREE.Vector3(6, 0, 2);
 camera.position.copy(HOME);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.target.copy(TARGET); controls.enableDamping = true; controls.maxPolarAngle = Math.PI * 0.47;
-controls.minDistance = 20; controls.maxDistance = 110;
+controls.minDistance = 20; controls.maxDistance = 140;
 
 scene.add(new THREE.HemisphereLight(0xbfd4ff, 0x10131c, 0.9));
 const sun = new THREE.DirectionalLight(0xffffff, 1.4); sun.position.set(20, 40, 25); scene.add(sun);
@@ -149,23 +169,36 @@ function node(key, shape, color, x, z, size = 1) {
 }
 
 // ---------------------------------------------------------------- layout
-zone('Clients', -26, 0, 10, 20, 0x3ddc97);
-zone('Vault cluster (Raft)', -6, 0, 20, 20, 0xffd814);
-zone('Metrics', 18, -11, 22, 10, 0x4da3ff);
-zone('SIEM', 18, 8, 30, 14, 0xff8a3d);
+zone('Clients', -30, 0, 10, 20, 0x3ddc97);
+zone('Vault cluster (Raft)', -11, 0, 22, 20, 0xffd814);
+zone('Metrics', 16, -11, 26, 10, 0x4da3ff);
+zone('SIEM', 18, 9, 34, 14, 0xff8a3d);
+zone('Identity and intake', -15, -23, 30, 10, 0xb57cff);
+zone('IaC pipeline (optional)', 17, -24, 20, 8, 0x8a98b3);
+zone('Kubernetes (kind)', -13, 22, 34, 12, 0x22d3ee);
 
 const N = {
-  'loadgen':        node('loadgen', 'small', C.client, -26, -4),
-  'incident.sh':    node('incident.sh', 'small', C.alert, -26, 5),
-  'vault-1':        node('vault-1', 'vault', C.vault, -9, -4),
-  'vault-2':        node('vault-2', 'vault', C.standby, -1, -2),
-  'vault-3':        node('vault-3', 'vault', C.standby, -6, 5),
-  'Prometheus':     node('Prometheus', 'box', C.prom, 12, -11),
+  'loadgen':        node('loadgen', 'small', C.client, -30, -4),
+  'incident.sh':    node('incident.sh', 'small', C.alert, -30, 5),
+  'vault-1':        node('vault-1', 'vault', C.vault, -14, -4),
+  'vault-2':        node('vault-2', 'vault', C.standby, -5, -2),
+  'vault-3':        node('vault-3', 'vault', C.standby, -11, 5),
+  'Prometheus':     node('Prometheus', 'box', C.prom, 9, -11),
   'Grafana':        node('Grafana', 'box', C.grafana, 23, -11),
-  'Shared volume':  node('Shared volume', 'db', 0x6b7a99, 8, 6, 0.8),
-  'Wazuh manager':  node('Wazuh manager', 'box', C.wazuh, 16, 8),
-  'Wazuh indexer':  node('Wazuh indexer', 'db', 0x2a6fd0, 24, 4, 0.9),
-  'Wazuh dashboard':node('Wazuh dashboard', 'box', 0x5ab0ff, 30, 11),
+  'Log volumes':    node('Log volumes', 'db', 0x6b7a99, 4, 9, 0.8),
+  'Wazuh agents':   node('Wazuh agents', 'small', 0x7fb2ff, 11, 9),
+  'Wazuh manager':  node('Wazuh manager', 'box', C.wazuh, 19, 7),
+  'Wazuh indexer':  node('Wazuh indexer', 'db', 0x2a6fd0, 27, 5, 0.9),
+  'Wazuh dashboard':node('Wazuh dashboard', 'box', 0x5ab0ff, 31, 13),
+  'Keycloak':       node('Keycloak', 'box', C.kc, -25, -23),
+  'n8n':            node('n8n', 'box', C.n8n, -15, -23),
+  'Mailpit':        node('Mailpit', 'small', C.mail, -5, -23),
+  'GitHub runner':  node('GitHub runner', 'small', 0x9aa6bd, 12, -24),
+  'Terraform state':node('Terraform state', 'db', 0x52627e, 22, -24, 0.7),
+  'API server':     node('API server', 'box', 0x326ce5, -25, 22),
+  'Agent Injector': node('Agent Injector', 'small', C.k8s, -16, 25),
+  'settlement-api': node('settlement-api', 'small', 0x2bd9a0, -7, 20),
+  'intruder':       node('intruder', 'small', 0x9b3b4a, 0, 25),
 };
 const active = { key:'vault-1' };
 
@@ -205,10 +238,21 @@ flow('loadgen', 'vault-2', C.req, 3, 0.3);
 flow('incident.sh', 'vault-3', C.req, 2, 0.25);
 for (const k of ['vault-1', 'vault-2', 'vault-3']) flow(k, 'Prometheus', C.metrics, 3, 0.2, 5);
 flow('Prometheus', 'Grafana', C.metrics, 3, 0.3, 2);
-for (const k of ['vault-1', 'vault-2', 'vault-3']) flow(k, 'Shared volume', C.logs, 2, 0.2, 2.5);
-flow('Shared volume', 'Wazuh manager', C.logs, 3, 0.3, 2);
+for (const k of ['vault-1', 'vault-2', 'vault-3']) flow(k, 'Log volumes', C.logs, 2, 0.2, 2.5);
+flow('Log volumes', 'Wazuh agents', C.logs, 2, 0.3, 1.5);
+flow('Wazuh agents', 'Wazuh manager', C.logs, 3, 0.3, 2);
 flow('Wazuh manager', 'Wazuh indexer', C.logs, 3, 0.3, 2);
 flow('Wazuh indexer', 'Wazuh dashboard', C.logs, 3, 0.3, 2);
+flow('vault-1', 'Keycloak', C.idp, 2, 0.15, 3);           // OIDC discovery and code exchange
+flow('n8n', 'Keycloak', C.idp, 2, 0.15, 2);               // group lookup
+flow('n8n', 'Mailpit', C.mail, 2, 0.15, 2);               // approval emails
+flow('n8n', 'vault-2', C.req, 2, 0.12, 4);                // provisioning (AppRole)
+flow('GitHub runner', 'vault-2', C.req, 2, 0.1, 6);       // plan and apply (JWT)
+flow('GitHub runner', 'Terraform state', C.client, 2, 0.15, 1.5);
+flow('vault-1', 'API server', C.k8s, 2, 0.15, 5);         // TokenReview
+flow('Agent Injector', 'settlement-api', C.k8s, 2, 0.15, 1.5);
+flow('settlement-api', 'vault-3', C.req, 3, 0.25, 4);     // Agent login and secret read
+flow('intruder', 'vault-3', C.alert, 2, 0.15, 5);         // refused: namespace not authorized
 rebuildRaft();
 
 // ---------------------------------------------------------------- interaction
@@ -220,11 +264,13 @@ function select(key) {
 }
 function welcome() {
   info.innerHTML = `<h2>What you are looking at</h2>
-  <div class="tag">docker compose · one command: <code>./lab.sh up</code></div>
+  <div class="tag">docker compose · <code>./lab.sh up</code>, then <code>oidc up</code>, <code>n8n up</code>, <code>k8s up</code></div>
   <ul><li><b>Vault</b>: 3 Raft nodes, initialized, unsealed and seeded automatically</li>
   <li><b>Metrics</b>: Prometheus scrapes every node; Grafana shows 42 panels; 11 alert rules</li>
-  <li><b>SIEM</b>: Wazuh reads the audit log and server logs; 20 custom rules; a Vault SIEM dashboard</li>
-  <li><b>Traffic</b>: a load generator, plus an incident script for the SIEM</li></ul>
+  <li><b>SIEM</b>: a Wazuh agent per node ships audit and server logs; 20 custom rules</li>
+  <li><b>Identity</b>: Keycloak groups become Vault external groups through OIDC</li>
+  <li><b>Onboarding</b>: an n8n form with email approvals provisions policies, groups and roles</li>
+  <li><b>Kubernetes</b>: a kind cluster; the Vault Agent gives the settlement app its secret</li></ul>
   <p>Click any component for details, or try the buttons below.</p>`;
 }
 welcome();
@@ -267,6 +313,40 @@ document.getElementById('incident').onclick = () => {
   <p>Open Wazuh &gt; Dashboards &gt; Vault SIEM.</p>`;
 };
 
+let stepTimer = null;
+function steps(title, tag, list, keys, color) {
+  let i = 0;
+  const show = () => {
+    info.innerHTML = `<h2>${title}</h2><div class="tag">${tag}</div><ol>` +
+      list.map((x, j) => `<li class="${j < i ? 'done' : j === i ? 'now' : ''}">${x}</li>`).join('') + '</ol>';
+    (keys[i] || []).forEach(k => flash.push({ m: N[k], t: 0, c: color }));
+  };
+  clearInterval(stepTimer); show();
+  stepTimer = setInterval(() => { i++; if (i >= list.length) clearInterval(stepTimer); show(); }, 1600);
+}
+document.getElementById('onboard').onclick = () => steps('Onboarding a team', 'n8n form · Mailpit approvals · Vault · Kubernetes', [
+  'Rita submits the form: binding app-10427-settlement-prod-vendor-api',
+  'n8n logs in with AppRole and reads the registry from kv/platform/onboarding-bindings',
+  'n8n looks up the Keycloak group /vault-apps/app-10427-settlement-prod-editors',
+  'Emails: Rita confirms, the owner approves, security approves (prod)',
+  'n8n writes two policies, the external group with its OIDC alias, and the Kubernetes role',
+  'Alice logs in through Keycloak and writes api_key',
+  'The settlement Pod logs in with its ServiceAccount token; Vault checks it with TokenReview',
+  'The Agent renders /vault/secrets/vendor-api: vendor-api=vendor-key-v1',
+], [['n8n'], ['n8n', 'vault-2'], ['Keycloak'], ['Mailpit'], ['vault-1', 'vault-2', 'vault-3'], ['Keycloak', 'vault-1'], ['API server', 'settlement-api'], ['settlement-api']], C.ok);
+document.getElementById('intruder').onclick = () => {
+  clearInterval(stepTimer);
+  const f = flows.find(f => f.from === 'intruder'); f.speed = 1.0; setTimeout(() => f.speed = 0.15, 5000);
+  flash.push({ m: N['intruder'], t: 0 }); setTimeout(() => flash.push({ m: N['API server'], t: 0, c: C.k8s }), 700);
+  setTimeout(() => flash.push({ m: N['intruder'], t: 0 }), 1500);
+  info.innerHTML = `<h2>Intruder</h2><div class="tag">namespace intruder · ServiceAccount settlement-api</div>
+  <ol><li>The Pod presents its ServiceAccount token to <code>auth/k8s-lab-01/login</code></li>
+  <li>Vault asks the API server (TokenReview): the token is <code>system:serviceaccount:intruder:settlement-api</code></li>
+  <li>The role only binds namespace <code>payments-settlement</code></li>
+  <li><code>Code: 403 · namespace not authorized</code>; the Pod stays in Init</li></ol>
+  <p>Copying a ServiceAccount name does not copy its identity.</p>`;
+};
+
 // ---------------------------------------------------------------- loop
 const clock = new THREE.Clock();
 function frame() {
@@ -277,7 +357,7 @@ function frame() {
   const t = clock.elapsedTime;
   const a = N[active.key]; a.material.emissiveIntensity = 0.25 + 0.15 * Math.sin(t * 3);
   flash = flash.filter(fl => {
-    fl.t += dt; fl.m.material.emissive.setHex(C.alert); fl.m.material.emissiveIntensity = Math.max(0, 0.9 - fl.t / 2);
+    fl.t += dt; fl.m.material.emissive.setHex(fl.c || C.alert); fl.m.material.emissiveIntensity = Math.max(0, 0.9 - fl.t / 2);
     if (fl.t > 2) { fl.m.material.emissive.copy(fl.m.material.color); return false; } return true;
   });
   controls.update(); renderer.render(scene, camera); labels.render(scene, camera);
